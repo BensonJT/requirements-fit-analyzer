@@ -2613,3 +2613,83 @@ def test_screen_rejects_only_under_the_hourly_floor(monkeypatch):
     assert any("under the $40/hr floor" in r for r in low.reasons)
     salaried = S.screen(_hourly_listing(45, "full_time"), skip_tracker=True)
     assert any("under the $130,000 floor" in r for r in salaried.reasons)
+
+
+# ---------------------------------------------------------------- Avature KPMG template (2026-11-27)
+def _kpmg_card(job_id, title, line):
+    return (f'<div class="result"><div class="resultsData"><p><a href="https://example.avature.net/careers/'
+            f'JobDetail?jobId={job_id}&srcCat=Internet">{title}</a></p><span> {line} &nbsp; </span></div>'
+            f'<div class="resultsBtn"><a href="/apply?jobId={job_id}">Apply now</a></div></div>')
+
+
+def test_avature_kpmg_template_search_path_cards_and_count(monkeypatch):
+    cards = [_kpmg_card("139516", "Actuarial Manager", "Audit and Assurance\n      -\n      Hartford, CT; Chicago, IL"),
+             _kpmg_card("139513", "AI Director", "Advisory - Washington, DC"),
+             _kpmg_card("139600", "Tax Senior", "Tax - Mumbai, IN")]
+    urls = []
+
+    class Resp:
+        def __init__(self, text):
+            self.text = text
+
+    def fake(c, method, url, **kw):
+        urls.append(url)
+        off = int(url.rsplit("jobOffset=", 1)[1])
+        return Resp('<div class="paginationLabel">1 - 2 of <b>3</b> results</div>' + "".join(cards[off:off + 2]))
+
+    monkeypatch.setattr(A, "_request", fake)
+    monkeypatch.setattr(A, "AVATURE_PAGE_DELAY", 0)
+    row = {"employer": "KPMG", "platform": "avature", "identifier_1": "https://example.avature.net",
+           "identifier_2": "careers", "identifier_3": "SearchResults"}
+    out = A.list_jobs(row)
+    assert urls[0] == "https://example.avature.net/careers/SearchResults/?jobOffset=0"
+    assert [p["req_id"] for p in out] == ["139516", "139513", "139600"] and not getattr(out, "truncated", False)
+    assert out[0]["location_primary"] == "Hartford, CT; Chicago, IL"
+    assert A.json.loads(out[0]["locations"]) == ["Hartford, CT", "Chicago, IL"]
+    assert (out[0]["country"], out[1]["country"]) == ("US", "US")
+
+
+def test_avature_state_code_tail_only_counts_on_kpmg_cards():
+    assert A._avature_country("Bangalore, IN") is None             # India, not Indiana, on article boards
+    assert A._avature_country("Cary, NC", state_codes=True) == "US"
+
+
+def test_eightfold_location_filter_from_identifier_3(monkeypatch):
+    calls = []
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._p = payload
+
+        def json(self):
+            return self._p
+
+        def raise_for_status(self):
+            pass
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url):
+            return Resp({})
+
+    monkeypatch.setattr(A, "client", lambda: FakeClient())
+
+    def fake(c, method, url, **kw):
+        calls.append(url)
+        start = int(url.split("&start=")[1].split("&")[0])
+        pos = [{"id": 1, "name": "Ops Director", "location": "Bethesda, MD"}] if start == 0 else []
+        return Resp({"data": {"positions": pos, "count": 1}})
+
+    monkeypatch.setattr(A, "_request", fake)
+    monkeypatch.setattr(A, "PAGE_DELAY", 0)
+    row = {"employer": "LM", "platform": "eightfold", "identifier_1": "https://lm.eightfold.ai",
+           "identifier_2": "lm.com", "identifier_3": "United States"}
+    out = A.list_jobs(row)
+    assert len(out) == 1 and all("&location=United%20States" in u for u in calls)

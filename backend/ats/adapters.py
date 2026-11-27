@@ -1308,6 +1308,12 @@ def eightfold_jobs(row, max_pages=None, scope=None):
             break
         if base is None:
             raise RuntimeError(f"{row['employer']}: both Eightfold list endpoints refused (403)")
+        # identifier_3 = an optional location filter ("United States"): Lockheed Martin's board is
+        # global (6,867) and filters to 6,613 US postings with it (2026-11-27). The count the board
+        # reports is then the filtered count, so the completeness check below still holds.
+        loc_filter = (row.get("identifier_3") or "").strip()
+        if loc_filter:
+            base = f"{base}&location={quote(loc_filter)}"
 
         # Pages shift while a long pull runs: a posting the employer refreshes jumps to
         # the top of the timestamp order and everything under it moves one slot, so a
@@ -1897,6 +1903,10 @@ def successfactors_rmk_detail(row, posting):
 # Each result is an `article--result` with a /JobDetail/<slug>/<id> link. The JD comes from the
 # job page's JobPosting JSON-LD (Deloitte) or its article__content__view fields (MetLife, whose
 # JSON-LD has no description). A removed job 404s (Gone).
+# A second, older template (KPMG, 2026-11-27) lists `div.result` cards with a
+# /JobDetail?jobId=<id> link and a "<category> - City, ST; City, ST" line, counts as
+# "1 - 10 of 768 results", and searches at /SearchResults/ instead of /SearchJobs/:
+# identifier_3 names that search page when it is not SearchJobs.
 # User agent: Deloitte's nginx answers 406 to the desktop-Linux browser string `client()` sends,
 # while a plain, honest client string is served normally, so this adapter identifies itself as
 # what it is instead of posing as a browser. No challenge is involved or worked around.
@@ -1905,7 +1915,8 @@ AVATURE_PAGE_DELAY = 0.5
 _AVATURE_COUNT = re.compile(r'aria-label="([\d,]+) results?"')
 _AVATURE_FLOOR = re.compile(r'data-total="(\d+)\+"')
 _AVATURE_EXACT = re.compile(r'data-total="(\d+)"')
-_AVATURE_ID = re.compile(r"/JobDetail/(?:[^/?#]+/)?(\d+)(?:[/?#]|$)")
+_AVATURE_ID = re.compile(r"/JobDetail/(?:[^/?#]+/)?(\d+)(?:[/?#]|$)|/JobDetail/?\?(?:[^#]*&)?jobId=(\d+)")
+_AVATURE_OF = re.compile(r"\bof\s*(?:<[^>]+>\s*)*([\d,]+)\s*(?:<[^>]+>\s*)*results?\b")
 _AVATURE_LDJSON = re.compile(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
 
 
@@ -1920,10 +1931,17 @@ def _avature_base(row):
     return f"{host}/{(row['identifier_2'] or '').strip('/')}"
 
 
-def _avature_country(*locs):
+def _avature_search(row):
+    return (row.get("identifier_3") or "SearchJobs").strip("/") or "SearchJobs"
+
+
+def _avature_country(*locs, state_codes=False):
+    """US when a location ends in a US country name. `state_codes` also takes a bare "City, ST" tail,
+    only for the KPMG template, whose board is US-only: elsewhere "IN" would read India as Indiana."""
+    from backend.screen import _STATES
     for loc in locs:
-        tail = (loc or "").rsplit(",", 1)[-1].strip().lower()
-        if tail in _US_COUNTRY_NAMES:
+        tail = (loc or "").rsplit(",", 1)[-1].strip()
+        if tail.lower() in _US_COUNTRY_NAMES or (state_codes and tail in _STATES):
             return "US"
     return None
 
@@ -1949,6 +1967,10 @@ def _avature_page(html):
         m = _AVATURE_FLOOR.search(html) or _AVATURE_EXACT.search(html)
         if m:
             total, floor = int(m.group(1)), m.re is _AVATURE_FLOOR
+        else:
+            m = _AVATURE_OF.search(html)
+            if m:
+                total = int(m.group(1).replace(",", ""))
     out = []
     for art in BeautifulSoup(html, "lxml").select("article[class*='article--result']"):
         a = art.select_one("h3 a[href*='/JobDetail']") or art.select_one("a[href*='/JobDetail']")
@@ -1966,7 +1988,7 @@ def _avature_page(html):
         posted = art.select_one(".list-item-posted")
         title = a.get_text(" ", strip=True)
         out.append(N.base(
-            req_id=m.group(1),
+            req_id=m.group(1) or m.group(2),
             title=title,
             url=a.get("href"),
             location_primary=loc,
@@ -1976,6 +1998,25 @@ def _avature_page(html):
             posted_at=_avature_date(posted.get_text(" ", strip=True)) if posted else None,
             raw_json=N.raw({"href": a.get("href"), "title": title, "location": loc,
                             "posted": posted.get_text(" ", strip=True) if posted else None}),
+        ))
+    for card in BeautifulSoup(html, "lxml").select("div.result"):   # KPMG template
+        a = card.select_one(".resultsData a[href*='JobDetail']")
+        m = _AVATURE_ID.search(a.get("href") or "") if a is not None else None
+        if not m:
+            continue
+        span = card.select_one(".resultsData span")
+        line = re.sub(r"\s+", " ", span.get_text(" ", strip=True)).strip() if span else ""   # \s covers &nbsp;
+        locs = [x.strip() for x in line.rsplit(" - ", 1)[-1].split(";") if x.strip()] if line else []
+        title = a.get_text(" ", strip=True)
+        out.append(N.base(
+            req_id=m.group(1) or m.group(2),
+            title=title,
+            url=a.get("href"),
+            location_primary=locs[0] if len(locs) == 1 else ("; ".join(locs) or None),
+            locations=N.locations_json(locs) if locs else None,
+            country=_avature_country(*locs, state_codes=True),
+            workplace_type=N.workplace_type(None, line, title),
+            raw_json=N.raw({"href": a.get("href"), "title": title, "line": line}),
         ))
     return total, floor, out
 
@@ -1987,12 +2028,12 @@ def _avature_pass(c, row, base, order, max_pages):
     """One ordered pass over the board: (postings, total, floor, capped)."""
     out, seen, offset, pages, total, floor = [], set(), 0, 0, None, False
     while True:
-        html = _request(c, "GET", f"{base}/SearchJobs/?{order}jobOffset={offset}").text
+        html = _request(c, "GET", f"{base}/{_avature_search(row)}/?{order}jobOffset={offset}").text
         page_total, page_floor, got = _avature_page(html)
         if pages == 0:
             if page_total is None and not got:
                 # Never return [] for an unread board: the close pass would take every posting down.
-                raise RuntimeError(f"{row['employer']}: no results and no count on {base}/SearchJobs/")
+                raise RuntimeError(f"{row['employer']}: no results and no count on {base}/{_avature_search(row)}/")
             total, floor = page_total, page_floor
         fresh = [p for p in got if p["req_id"] not in seen]
         for p in fresh:

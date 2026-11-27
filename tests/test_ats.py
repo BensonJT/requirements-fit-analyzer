@@ -2693,3 +2693,69 @@ def test_eightfold_location_filter_from_identifier_3(monkeypatch):
            "identifier_2": "lm.com", "identifier_3": "United States"}
     out = A.list_jobs(row)
     assert len(out) == 1 and all("&location=United%20States" in u for u in calls)
+
+
+# ---------------------------------------------------------------- Cornerstone csod (2026-11-27)
+_CSOD_PAGE_HTML = ('<script>if(!csod.context || !csod.context.token) csod.context={"corp":"leidosbiomed","user":-103,'
+                   '"cultureID":1,"cultureName":"en-US","endpoints":{"cloud":"https://api.example.test/","api":"/"},'
+                   '"token":"guest-token"};</script>')
+
+
+def _csod_fixture():
+    with open(os.path.join(os.path.dirname(__file__), "fixtures", "csod", "fnl_page.json")) as f:
+        return json.load(f)
+
+
+def _csod_fake(pages, calls):
+    class Resp:
+        def __init__(self, text=None, payload=None):
+            self.text, self._p = text, payload
+
+        def json(self):
+            return self._p
+
+    def fake(c, method, url, **kw):
+        calls.append((method, url, kw))
+        if method == "GET":
+            return Resp(text=_CSOD_PAGE_HTML)
+        return Resp(payload=pages[kw["json"]["pageNumber"] - 1])
+    return fake
+
+
+def test_csod_pages_with_guest_token_and_maps_records(monkeypatch):
+    d = _csod_fixture()
+    reqs = d["data"]["requisitions"]
+    p1 = {"data": {"totalCount": 3, "requisitions": reqs[:2]}}
+    p2 = {"data": {"totalCount": 3, "requisitions": reqs[2:]}}
+    calls = []
+    monkeypatch.setattr(A, "_request", _csod_fake([p1, p2], calls))
+    monkeypatch.setattr(A, "CSOD_PAGE_DELAY", 0)
+    row = {"employer": "FNL", "platform": "csod", "identifier_1": "https://leidosbiomed.csodfed.com",
+           "identifier_2": "4", "identifier_3": "leidosbiomed"}
+    out = A.list_jobs(row)
+    assert calls[0][1] == "https://leidosbiomed.csodfed.com/ux/ats/careersite/4/home?c=leidosbiomed"
+    post = calls[1]
+    assert post[1] == "https://api.example.test/rec-job-search/external/jobs"
+    assert post[2]["headers"]["Authorization"] == "Bearer guest-token" and post[2]["json"]["careerSiteId"] == 4
+    assert len(out) == 3 and not getattr(out, "truncated", False) and len(calls) == 3
+    first = out[0]
+    assert first["req_id"] == str(reqs[0]["requisitionId"]) and first["country"] == "US"
+    assert first["location_primary"] == "Frederick, MD, US"
+    assert first["url"].endswith(f"/home/requisition/{reqs[0]['requisitionId']}?c=leidosbiomed")
+    assert first["description_text"].startswith("PROGRAM DESCRIPTION")
+    assert first["posted_at"] == date(2026, 11, 25) and first["posting_end_at"] is None
+    assert "csod" in A.IMPLEMENTED_PLATFORMS and "csod" not in A.DETAIL_PLATFORMS
+
+
+def test_csod_short_board_is_truncated_and_unread_board_raises(monkeypatch):
+    reqs = _csod_fixture()["data"]["requisitions"]
+    row = {"employer": "FNL", "platform": "csod", "identifier_1": "leidosbiomed.csodfed.com",
+           "identifier_2": "careersite 4", "identifier_3": "c=leidosbiomed"}
+    monkeypatch.setattr(A, "CSOD_PAGE_DELAY", 0)
+    monkeypatch.setattr(A, "_request", _csod_fake([{"data": {"totalCount": 5, "requisitions": reqs}},
+                                                   {"data": {"totalCount": 5, "requisitions": []}}], []))
+    assert getattr(A.list_jobs(row), "truncated", False)          # 3 of 5: never close-pass
+    monkeypatch.setattr(A, "_request", _csod_fake([{"status": 401}], []))
+    import pytest
+    with pytest.raises(RuntimeError):
+        A.list_jobs(row)

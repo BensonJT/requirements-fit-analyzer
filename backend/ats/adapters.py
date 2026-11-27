@@ -2204,6 +2204,104 @@ def jibe_jobs(row, max_pages=None):
     return out
 
 
+# ================================================================ Cornerstone OnDemand career sites (csod)
+# The career site (<corp>.csod.com / .csodfed.com /ux/ats/careersite/<site>/home?c=<corp>) is a JS app. Its page
+# sets `csod.context` with the anonymous guest user (-103), a short-lived bearer token the page issues to every
+# visitor, and `endpoints.cloud` (the regional API host: us.api.csod.com, us-il2-hs.api.csodfed.com). The page's
+# own script POSTs rec-job-search/external/jobs with that token; this adapter makes the same call, identifies
+# itself honestly (no browser user agent) and keeps the site's robots.txt Crawl-delay (10 s) between pages. Each
+# record carries the full JD as plain text (`externalDescription`), so there is no detail stage. The user ran the
+# probe and approved the build 2026-11-27 (FNL: 41 jobs, JDs 2.4-10.8K chars).
+# Registry: identifier_1 = career-site host, identifier_2 = career site id (4), identifier_3 = corp code
+# (blank = the host's first label).
+CSOD_PAGE = 25
+CSOD_PAGE_DELAY = 10.0
+_CSOD_CONTEXT = re.compile(r"csod\.context=(\{.*?\});", re.S)
+
+
+def _csod_ids(row):
+    host = (row.get("identifier_1") or "").strip().rstrip("/")
+    host = host if host.startswith("http") else f"https://{host}"
+    site = int(re.sub(r"\D", "", row.get("identifier_2") or "") or 0)
+    if not site:
+        raise ValueError(f"{row.get('employer')}: csod row needs the career site id in identifier_2")
+    corp = (row.get("identifier_3") or "").strip().removeprefix("c=") or host.split("//", 1)[1].split(".", 1)[0]
+    return host, site, corp
+
+
+def _csod_date(value):
+    value = (value or "").strip()
+    try:
+        return datetime.strptime(value, "%m/%d/%Y").date()
+    except ValueError:
+        return None
+
+
+def _csod_position(host, site, corp, r):
+    locs = r.get("locations") or []
+    texts = [", ".join(x for x in (l.get("city"), l.get("state"), l.get("country")) if x) for l in locs]
+    texts = [t for t in texts if t]
+    countries = {(l.get("country") or "").upper() for l in locs if l.get("country")}
+    text = N.html_to_text(r.get("externalDescription") or "") if "<" in (r.get("externalDescription") or "") \
+        else (r.get("externalDescription") or "").strip()
+    pay = N.pay_from_text(text)
+    rid = str(r.get("requisitionId"))
+    title = r.get("displayJobTitle")
+    return N.base(
+        req_id=rid,
+        title=title,
+        url=f"{host}/ux/ats/careersite/{site}/home/requisition/{rid}?c={corp}",
+        location_primary=texts[0] if len(texts) == 1 else ("; ".join(texts) or None),
+        locations=N.locations_json(texts) if texts else None,
+        country=countries.pop() if len(countries) == 1 else None,
+        workplace_type=N.workplace_type(None, *texts, title),
+        posted_at=_csod_date(r.get("postingEffectiveDate")),
+        posting_end_at=_csod_date(r.get("postingExpirationDate")),
+        pay_min=pay[0] if pay else None, pay_max=pay[1] if pay else None,
+        pay_interval=pay[2] if pay else None, pay_source="text" if pay else None,
+        description_text=text or None,
+        raw_json=N.raw({k: v for k, v in r.items() if k != "externalDescription"}),
+    )
+
+
+def csod_jobs(row, max_pages=None):
+    host, site, corp = _csod_ids(row)
+    with httpx.Client(timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": AVATURE_UA}) as c:
+        html = _request(c, "GET", f"{host}/ux/ats/careersite/{site}/home?c={corp}").text
+        m = _CSOD_CONTEXT.search(html)
+        if not m:
+            raise RuntimeError(f"{row['employer']}: no csod.context on the career-site page")
+        ctx = json.loads(m.group(1))
+        cloud, token = (ctx.get("endpoints") or {}).get("cloud"), ctx.get("token")
+        if not cloud or not token:
+            raise RuntimeError(f"{row['employer']}: csod.context has no cloud endpoint or guest token")
+        body = {"careerSiteId": site, "careerSitePageId": site, "pageNumber": 1, "pageSize": CSOD_PAGE,
+                "cultureId": ctx.get("cultureID") or 1, "cultureName": ctx.get("cultureName") or "en-US",
+                "searchText": "", "states": [], "countryCodes": [], "cities": [], "placeID": "", "radius": None,
+                "postingsWithinDays": None, "customFieldCheckboxKeys": [], "customFieldDropdowns": [],
+                "customFieldRadios": []}
+        out, seen, total = [], set(), None
+        while True:
+            data = _request(c, "POST", cloud.rstrip("/") + "/rec-job-search/external/jobs", json=body,
+                            headers={"Authorization": f"Bearer {token}"}).json().get("data")
+            if not isinstance(data, dict) or "requisitions" not in data:
+                # Never return []: an unread board must raise, or the close pass would close everything.
+                raise RuntimeError(f"{row['employer']}: no requisitions block, page {body['pageNumber']}")
+            total = data.get("totalCount") if total is None else total
+            got = data.get("requisitions") or []
+            for r in got:
+                if r.get("requisitionId") is not None and r["requisitionId"] not in seen:
+                    seen.add(r["requisitionId"])
+                    out.append(_csod_position(host, site, corp, r))
+            if not got or (total is not None and len(out) >= total):
+                break
+            if max_pages and body["pageNumber"] >= max_pages:
+                return Truncated(out)
+            body["pageNumber"] += 1
+            time.sleep(CSOD_PAGE_DELAY)
+    return Truncated(out) if total is not None and len(out) < total else out
+
+
 # ================================================================ BrassRing (Infinite / Kenexa TalentGateway)
 # sjobs.brassring.com serves every client from one host. The home page (?partnerid=&siteid=) sets the session
 # cookies and carries three things the JSON calls need: the hidden `CookieValue` (EncryptedSessionValue), the
@@ -3199,6 +3297,7 @@ _LIST = {
     "successfactors_rmk": successfactors_rmk_jobs,
     "avature": avature_jobs,
     "jibe": jibe_jobs,
+    "csod": csod_jobs,
     "brassring": brassring_jobs,
     "amazon": amazon_jobs,
     "radancy": radancy_jobs,

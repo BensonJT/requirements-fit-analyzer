@@ -200,6 +200,7 @@ The daily pipeline runs a gated Jev stage just before the second judge only when
 | UKG Pro Recruiting (UltiPro job boards) | title, locations, posted date, category, remote flag | yes (embedded opportunity record: JD, pay) | tenant code, board GUID, host (`recruiting` or `recruiting2`) |
 | Precision Federal (own careers site, `precisionfederal`) | title, category, hourly rate, engagement (1099 / W-2, part-time), location; pull refused if the card count differs from the page's ItemList count | yes (JobPosting JSON-LD: JD, posted date, valid-through, pay) | site host (`precisionfederal.com`) |
 | BrassRing (Infinite TalentGateway) | title, location (the client's own field), last-updated date; needs a home-page session | yes (labelled sections, same session) | partnerid, siteid, optional location field override |
+| Cornerstone OnDemand career sites (`csod`; `<corp>.csod.com`, `.csodfed.com`) | everything, including the full JD as plain text; the page's own anonymous guest token, 10 s between pages (robots.txt Crawl-delay) | not needed | career-site host, career site id (`4`), corp code (blank = first host label) |
 
 USAJobs is the one adapter that is not a whole-board pull: it's a keyword search over `backend/profile.py`'s title phrases, so a posting missing from a run's results is never taken as evidence it's gone — only its own `ApplicationCloseDate` closes it. Missing credentials skip the adapter (one log line), they never fail the sweep. One registry row enables it regardless of `identifier_*` values (leave them blank).
 
@@ -269,6 +270,7 @@ Planning Center,greenhouse,planningcenter,,,,manual,
 | `https://apply.careers.microsoft.com/careers/job/123` | `eightfold` | `https://apply.careers.microsoft.com`, `microsoft.com` |
 | `https://recruiting.paylocity.com/recruiting/jobs/All/cd6cba65-…/Logos` | `paylocity` | `cd6cba65-…` (the GUID), `Logos` |
 | `https://sjobs.brassring.com/TGnewUI/Search/home/HomeWithPreLoad?partnerid=25397&siteid=5259&...` | `brassring` | `25397`, `5259` |
+| `https://leidosbiomed.csodfed.com/ux/ats/careersite/4/home?c=leidosbiomed` | `csod` | `https://leidosbiomed.csodfed.com`, `4`, `leidosbiomed` |
 
 **Things that trip people up:**
 - **Vanity careers sites hide the ATS.** A branded site like `careers.example.com` is often a front end for Workday or Oracle. Click Apply and watch where you land.

@@ -1,0 +1,411 @@
+{
+ "status": "Success",
+ "timestamp": "2026-11-27T18:32:17.4047358Z",
+ "data": {
+  "totalCount": 3,
+  "requisitions": [
+   {
+    "requisitionId": 4761,
+    "postingEffectiveDate": "11/25/2026",
+    "postingExpirationDate": "-",
+    "displayJobTitle": "Laboratory Animal Technician",
+    "locations": [
+     {
+      "city": "Frederick",
+      "state": "MD",
+      "country": "US"
+     }
+    ],
+    "externalDescription": " PROGRAM DESCRIPTION The Laboratory Animal Sciences Program (LASP) provides exceptional quality animal care and technical support services for animal research performed at the National Cancer Institute at the Frederick National Laboratory for Cancer Research. LASP executes this mission by providing a broad spectrum of state-of-the-art technologies and services focused on the design, generation, characterization, and application of genetically engineered and biological animal models of human disease. The Gnotobiotic Facility (GF) team within the LASP assists research efforts focused on the role"
+   },
+   {
+    "requisitionId": 4770,
+    "postingEffectiveDate": "11/24/2026",
+    "postingExpirationDate": "-",
+    "displayJobTitle": "Service Worker Supervisor",
+    "locations": [
+     {
+      "city": "Frederick",
+      "state": "MD",
+      "country": "US"
+     }
+    ],
+    "externalDescription": " PROGRAM DESCRIPTION The Facilities Maintenance and Engineering (FME) Directorate is responsible for laboratory space, administrative space, infrastructure, campus landscape, planning, and design, and construction management at Frederick National Laboratory for Cancer Research. The ATRF Service Worker Supervisor is responsible for the overall management and implementation of the Custodial department. This supervisor provides leadership and continuity at the ATRF to keep the level of service to highest standards. The custodial department performs wide variety of housekeeping duties from floor w"
+   },
+   {
+    "requisitionId": 4759,
+    "postingEffectiveDate": "11/22/2026",
+    "postingExpirationDate": "-",
+    "displayJobTitle": "Partnership Development Lead",
+    "locations": [
+     {
+      "city": "Frederick",
+      "state": "MD",
+      "country": "US"
+     }
+    ],
+    "externalDescription": " PROGRAM DESCRIPTION The role of the Partnership Development Office (PDO) is to work with Frederick National Laboratory for Cancer Research (FNLCR) staff to assist in building multi-disciplinary partnerships with academia, industry and private organizations in the biomedical space. The goal of these collaborative agreements is to accelerate treatment for cancer and AIDS by bridging the gap between late discovery and early development of diagnostics and therapeutics, developing cross-cutting technology platforms, and developing data standards. PDO is one of three teams that make up the Center f"
+   }
+  ],
+  "filters": [
+   {
+    "filterType": "Country",
+    "doLocalize": true,
+    "items": [
+     {
+      "key": "us",
+      "text": "Country.US",
+      "count": 41
+     }
+    ]
+   },
+   {
+    "filterType": "State",
+    "doLocalize": false,
+    "items": [
+     {
+      "key": "md",
+      "text": "MD",
+      "count": 39
+     }
+    ]
+   },
+   {
+    "filterType": "City",
+    "doLocalize": false,
+    "items": [
+     {
+      "key": "frederick",
+      "text": "Frederick",
+      "count": 33
+     },
+     {
+      "key": "bethesda",
+      "text": "Bethesda",
+      "count": 5
+     },
+     {
+      "key": "rockville",
+      "text": "Rockville",
+      "count": 1
+     }
+    ]
+   },
+   {
+    "filterType": "DatePosted",
+    "doLocalize": true,
+    "items": [
+     {
+      "key": "WithinThreeDays",
+      "text": "WithinThreeDays",
+      "count": 1
+     },
+     {
+      "key": "WithinSevenDays",
+      "text": "WithinSevenDays",
+      "count": 3
+     },
+     {
+      "key": "WithinFifteenDays",
+      "text": "WithinFifteenDays",
+      "count": 8
+     },
+     {
+      "key": "WithinThirtyDays",
+      "text": "WithinThirtyDays",
+      "count": 19
+     },
+     {
+      "key": "Anytime",
+      "text": "Anytime",
+      "count": 41
+     }
+    ]
+   }
+  ],
+  "customFieldFilters": [
+   {
+    "id": "58",
+    "items": [
+     {
+      "key": "no",
+      "count": 36
+     },
+     {
+      "key": "yes",
+      "count": 5
+     }
+    ]
+   },
+   {
+    "id": "63",
+    "items": [
+     {
+      "key": "50",
+      "count": 29
+     },
+     {
+      "key": "127",
+      "count": 12
+     }
+    ]
+   },
+   {
+    "id": "66",
+    "items": [
+     {
+      "key": "no",
+      "count": 39
+     },
+     {
+      "key": "yes",
+      "count": 2
+     }
+    ]
+   },
+   {
+    "id": "68",
+    "items": [
+     {
+      "key": "52",
+      "count": 40
+     },
+     {
+      "key": "53",
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "71",
+    "items": [
+     {
+      "key": "no",
+      "count": 39
+     },
+     {
+      "key": "yes",
+      "count": 2
+     }
+    ]
+   },
+   {
+    "id": "73",
+    "items": [
+     {
+      "key": "55",
+      "count": 32
+     },
+     {
+      "key": "56",
+      "count": 5
+     },
+     {
+      "key": "54",
+      "count": 4
+     }
+    ]
+   },
+   {
+    "id": "75",
+    "items": [
+     {
+      "key": "65",
+      "count": 21
+     },
+     {
+      "key": "64",
+      "count": 20
+     }
+    ]
+   },
+   {
+    "id": "87",
+    "items": [
+     {
+      "key": "100",
+      "count": 14
+     },
+     {
+      "key": "180",
+      "count": 6
+     },
+     {
+      "key": "78",
+      "count": 4
+     },
+     {
+      "key": "88",
+      "count": 4
+     },
+     {
+      "key": "108",
+      "count": 3
+     },
+     {
+      "key": "89",
+      "count": 3
+     },
+     {
+      "key": "129",
+      "count": 2
+     },
+     {
+      "key": "76",
+      "count": 2
+     },
+     {
+      "key": "69",
+      "count": 1
+     },
+     {
+      "key": "74",
+      "count": 1
+     },
+     {
+      "key": "80",
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "111",
+    "items": [
+     {
+      "key": "155",
+      "count": 10
+     },
+     {
+      "key": "162",
+      "count": 9
+     },
+     {
+      "key": "150",
+      "count": 5
+     },
+     {
+      "key": "158",
+      "count": 4
+     },
+     {
+      "key": "151",
+      "count": 2
+     },
+     {
+      "key": "145",
+      "count": 1
+     },
+     {
+      "key": "146",
+      "count": 1
+     },
+     {
+      "key": "147",
+      "count": 1
+     },
+     {
+      "key": "148",
+      "count": 1
+     },
+     {
+      "key": "149",
+      "count": 1
+     },
+     {
+      "key": "159",
+      "count": 1
+     },
+     {
+      "key": "160",
+      "count": 1
+     },
+     {
+      "key": "161",
+      "count": 1
+     },
+     {
+      "key": "163",
+      "count": 1
+     },
+     {
+      "key": "167",
+      "count": 1
+     },
+     {
+      "key": "168",
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "113",
+    "items": [
+     {
+      "key": "170",
+      "count": 31
+     },
+     {
+      "key": "171",
+      "count": 8
+     },
+     {
+      "key": "172",
+      "count": 2
+     }
+    ]
+   },
+   {
+    "id": "74",
+    "items": [
+     {
+      "key": "57",
+      "count": 30
+     },
+     {
+      "key": "58",
+      "count": 6
+     }
+    ]
+   },
+   {
+    "id": "93",
+    "items": [
+     {
+      "key": "118",
+      "count": 11
+     },
+     {
+      "key": "122",
+      "count": 6
+     },
+     {
+      "key": "169",
+      "count": 2
+     },
+     {
+      "key": "119",
+      "count": 1
+     }
+    ]
+   },
+   {
+    "id": "72",
+    "items": [
+     {
+      "key": "no",
+      "count": 2
+     }
+    ]
+   },
+   {
+    "id": "120",
+    "items": [
+     {
+      "key": "no",
+      "count": 2
+     }
+    ]
+   }
+  ]
+ }
+}

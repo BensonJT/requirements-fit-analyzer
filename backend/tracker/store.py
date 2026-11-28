@@ -293,11 +293,26 @@ def edit_field(conn, app_id, field, value, actor):
     return edit_fields(conn, app_id, {field: value}, actor)
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+
+
+def posting_url(conn, row):
+    """The posting's URL from jobs.fit_snapshot, else the first link in the row's notes (a `review` row from an
+    alert email has no posting ID, so its link travels in the notes), else None. Same rule as the sheet's link."""
+    if row.get("posting_id"):
+        hit = conn.execute("SELECT url FROM jobs.fit_snapshot WHERE posting_id = %s", [row["posting_id"]]).fetchone()
+        if hit and hit["url"]:
+            return hit["url"]
+    m = _URL_RE.search(row.get("notes") or "")
+    return m.group(0).rstrip(".,;") if m else None
+
+
 def get(conn, app_id):
     """One application with 'contacts' (name, role, ...) and 'events' (oldest first); None if absent."""
     row = conn.execute("SELECT * FROM tracker.vw_applications WHERE app_id = %s", [app_id]).fetchone()
     if row is None:
         return None
+    row["posting_url"] = posting_url(conn, row)
     row["contacts"] = conn.execute(
         """SELECT c.*, ac.role FROM tracker.app_contact ac JOIN tracker.contact c USING (contact_id)
             WHERE ac.app_id = %s ORDER BY c.name, ac.role""", [app_id]).fetchall()

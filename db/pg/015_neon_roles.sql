@@ -54,4 +54,9 @@ END $$;
 
 -- resume.action_verbs is a read-only replica owned by Forester: the app may read it, never change it.
 -- The Forester refresh runs as the owner.
-REVOKE INSERT, UPDATE, DELETE ON resume.action_verbs FROM resume_app;
+DO $$
+BEGIN
+  IF to_regclass('resume.action_verbs') IS NOT NULL THEN  -- absent in a fresh test database
+    REVOKE INSERT, UPDATE, DELETE ON resume.action_verbs FROM resume_app;
+  END IF;
+END $$;

@@ -3,6 +3,7 @@
 -- Columns keep their old names and order; vw_schema_columns and vw_schema_nullable gain table_schema
 -- as their LAST column (CREATE OR REPLACE VIEW can only add columns at the end). Safe to re-run.
 -- The views still live in schema resume. Unqualified names resolve via the database search_path (015).
+CREATE SCHEMA IF NOT EXISTS resume;  -- a fresh test database has no resume schema yet
 SET search_path = resume, public;
 
 CREATE OR REPLACE VIEW resume.vw_schema AS

@@ -13,12 +13,17 @@ Steps:
     3. Write keywords_bucket1.csv (phrase, bucket, skill_type, jd_count) beside the JD source, or to --output.
     4. With --resume: report exact-match coverage of the Bucket 1 phrases.
 
+The CSV is the record. Step 2 runs at temperature 0 with a fixed seed (JD_BUCKETIZE_SEED), so a rerun on the same
+JD usually returns the same buckets, but a hosted model is not guaranteed bit-for-bit repeatable (and the Groq
+fallback is a different model). So once a package has its keywords_bucket1.csv, rescore every resume draft against
+it with --no-reclassify; rerunning the bucketing moves the coverage target under the draft.
+
 Flags:
     --no-reclassify  Skip steps 0-3; read the existing CSV (keeps hand edits) and score --resume against it.
     --raw            Skip step 2 and put every extracted keyword in Bucket 1 (diagnostics).
 
 Environment (repo .env): GEMINI_API_KEY (shared with judge2), GROQ_API_KEY, LLM_GROQ_MODEL; optional
-JD_BUCKETIZE_MODEL, JD_BUCKETIZE_BATCH_SIZE, JD_BUCKETIZE_TPM, JD_BUCKETIZE_MAX_TOKENS, JD_BUCKETIZE_TIMEOUT.
+JD_BUCKETIZE_MODEL, JD_BUCKETIZE_SEED, JD_BUCKETIZE_BATCH_SIZE, JD_BUCKETIZE_TPM, JD_BUCKETIZE_MAX_TOKENS, JD_BUCKETIZE_TIMEOUT.
 Moved from resume_ide_v2 on 2026-10-30 (that project is retired).
 """
 from __future__ import annotations

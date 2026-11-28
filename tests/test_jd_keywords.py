@@ -143,3 +143,40 @@ def test_server_errors_are_refunded_to_the_pacer(monkeypatch):
     monkeypatch.setenv("JD_BUCKETIZE_TPM", "6000")   # one call's worth: without refunds attempt 2 would pace
     out = classify.bucketize([{"keyword": "governance"}], provider="aistudio", log=lambda *a: None)
     assert out["bucket1"] == ["governance"] and calls["n"] == 3 and waits == [0, 0, 0]
+
+
+class _Resp:
+    status_code = 200
+
+    def __init__(self, body):
+        self._body = body
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+@pytest.mark.parametrize("provider", ["aistudio", "groq"])
+def test_calls_pin_temperature_zero_and_a_seed(monkeypatch, provider):
+    """Backlog #303: bucketing is a classification, so each provider gets temperature 0 and a fixed seed."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.delenv("JD_BUCKETIZE_SEED", raising=False)
+    sent = {}
+
+    def fake_post(url, **kw):
+        sent.update(kw["json"])
+        if provider == "aistudio":
+            return _Resp({"candidates": [{"content": {"parts": [{"text": "{}"}]}}]})
+        return _Resp({"choices": [{"message": {"content": "{}"}}]})
+
+    monkeypatch.setattr(classify.httpx, "post", fake_post)
+    call = classify._aistudio_call if provider == "aistudio" else classify._groq_call
+    call("Keywords to classify:\n- governance", "m", 100, 5)
+    params = sent["generationConfig"] if provider == "aistudio" else sent
+    assert params["temperature"] == 0
+    assert params["seed"] == classify.DEFAULT_SEED
+    monkeypatch.setenv("JD_BUCKETIZE_SEED", "7")
+    call("Keywords to classify:\n- governance", "m", 100, 5)
+    params = sent["generationConfig"] if provider == "aistudio" else sent
+    assert params["seed"] == 7

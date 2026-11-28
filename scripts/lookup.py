@@ -33,6 +33,11 @@ What the summary shows, and where it comes from:
 
 The connection is read_only, so this never migrates or writes. A running sweep holds DuckDB's write lock;
 if the database is locked, wait for the sweep (or overnight run) to finish and retry.
+
+No DuckDB file (a cloud session, 2026-11-28): lookup reads Postgres instead, jobs.fit_snapshot through
+$RESUME_RO_URL (else $RESUME_DB_URL). That snapshot holds the identity, the JD, the screen and lens fields,
+Jev's result and the latest decision for every posting the nightly snapshot copied; the judge, coverage and
+tracker-mirror sections are DuckDB-only and print as "not in the snapshot".
 """
 import argparse
 import os
@@ -52,6 +57,8 @@ MEMORY_LIMIT = os.environ.get("JOBSEARCH_DUCKDB_MEMORY_LIMIT", "3500MB")
 
 
 def connect(path):
+    if not Path(path).exists():
+        return None  # no DuckDB here: main() falls back to the Postgres snapshot
     try:
         con = duckdb.connect(str(path), read_only=True)
     except duckdb.IOException as exc:
@@ -137,6 +144,8 @@ def main():
         ap.print_help()
         return 2
     con = connect(a.db)
+    if con is None:
+        return pg_main(a)
     if a.search:
         search(con, a.search, a.all, a.limit)
         return 0
@@ -154,6 +163,89 @@ def main():
             print(f"  {h[0]}  {h[3]:<7} {h[1]} | {h[2]}")
         return 3
     summary(con, hits[0][0], a.jd)
+    return 0
+
+
+# ── Postgres fallback (no DuckDB on this machine) ─────────────────────────────────────────────
+
+SNAP_SCREEN = ["final_score", "band", "verdict", "tier", "fit_process", "fit_technical", "fit_ai", "fit_required",
+               "fit_bullseye", "level_fit", "grade", "grade_process", "grade_technical", "grade_ai", "required_fit",
+               "lens_best", "rank_score", "rank_why", "screen_verdict", "screen_reasons", "location_ok", "location_note",
+               "gem_gate", "two_reviewer_fail", "track", "bridge_place", "verify_note"]
+
+
+def pg_connect():
+    url = os.environ.get("RESUME_RO_URL") or os.environ.get("RESUME_DB_URL")
+    if not url:
+        sys.exit(f"lookup: no DuckDB at {DEFAULT_DB} and no RESUME_RO_URL / RESUME_DB_URL for the Postgres snapshot.")
+    import psycopg
+    from psycopg.rows import dict_row
+    return psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=15)
+
+
+def pg_resolve(conn, target):
+    cols = "posting_id, employer, title, status"
+    t = target.strip()
+    with conn.cursor() as cur:
+        if "|" in t:
+            emp, title = (x.strip() for x in t.split("|", 1))
+            cur.execute(f"SELECT {cols} FROM jobs.fit_snapshot WHERE employer ILIKE %s AND title ILIKE %s "
+                        "ORDER BY (status = 'active') DESC, first_seen_at DESC LIMIT 20",
+                        [f"%{emp}%", f"%{title}%"])
+            return [tuple(r.values()) for r in cur.fetchall()]
+        for sql in ("posting_id = %s", "url = %s",
+                    "length(req_id) >= 4 AND position(req_id IN %s) > 0"):
+            cur.execute(f"SELECT {cols} FROM jobs.fit_snapshot WHERE {sql} LIMIT 20", [t])
+            rows = cur.fetchall()
+            if rows:
+                return [tuple(r.values()) for r in rows]
+    return []
+
+
+def pg_summary(conn, pid, with_jd):
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM jobs.fit_snapshot WHERE posting_id = %s", [pid])
+        p = cur.fetchone()
+    print(f"{p['employer']} | {p['title']}  [{p['status']}]   (Postgres snapshot of {p['snapshot_at']}: no DuckDB here)")
+    print(f"  posting_id         {pid}")
+    show("identity", p, ["url", "req_id", "location_primary", "workplace_type", "work_site", "employment_type", "pay_min",
+                         "pay_max", "pay_interval", "posted_at", "first_seen_at", "posting_end_at", "closed_at"])
+    show("screen (snapshot)", p, SNAP_SCREEN)
+    show("Jev (snapshot)", p, ["jev_result", "jev_note", "jev_required", "judge_required", "judge2_required"])
+    show("decision (snapshot)", p, ["latest_decision", "in_tracker"])
+    print("\njudge detail, coverage, tracker mirror: not in the snapshot (DuckDB only)")
+    if with_jd:
+        print("\njob description:\n")
+        print(p.get("description_text") or "(no JD in the snapshot)")
+
+
+def pg_main(a):
+    conn = pg_connect()
+    if a.search:
+        status = "" if a.all else "AND status = 'active'"
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT posting_id, employer, title, status, round(final_score::numeric, 1) AS s, verdict "
+                        f"FROM jobs.fit_snapshot WHERE (coalesce(title, '') || ' ' || coalesce(description_text, '')) ~* %s "
+                        f"{status} ORDER BY first_seen_at DESC NULLS LAST LIMIT %s", [a.search, a.limit])
+            rows = cur.fetchall()
+        for r in rows:
+            print(f"{r['posting_id']}  {r['s'] if r['s'] is not None else '-':>5}  {r['verdict'] or '-':<8} "
+                  f"{r['status']:<7} {r['employer']} | {r['title']}")
+        print("no matches" if not rows else "(Postgres snapshot: no DuckDB here)")
+        return 0
+    hits = pg_resolve(conn, a.target)
+    if not hits:
+        sys.exit(f"lookup: no posting in the Postgres snapshot matches {a.target!r}. Try --search '<regex>'.")
+    if len(hits) > 1 and "|" in a.target:
+        want = a.target.split("|", 1)[1].strip().lower()
+        exact = [h for h in hits if (h[2] or "").strip().lower() == want]
+        hits = exact if len(exact) == 1 else hits
+    if len(hits) > 1:
+        print(f"{len(hits)} postings match {a.target!r}; re-run with one posting_id:")
+        for h in hits[:20]:
+            print(f"  {h[0]}  {h[3]:<7} {h[1]} | {h[2]}")
+        return 3
+    pg_summary(conn, hits[0][0], a.jd)
     return 0
 
 

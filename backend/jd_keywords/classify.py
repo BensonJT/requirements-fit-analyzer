@@ -112,6 +112,16 @@ class TokenPacer:
             self.events.pop()
 
 
+# Bucketing is a classification, so both providers run at temperature 0 with a fixed seed (backlog #303: buckets
+# drifted between runs at 0.2). Free-tier hosted models are still not bit-for-bit deterministic, so the package's
+# keywords_bucket1.csv is the record: rescore a resume against it with --no-reclassify rather than re-bucketing.
+DEFAULT_SEED = 20261128
+
+
+def _seed() -> int:
+    return int(os.environ.get("JD_BUCKETIZE_SEED", DEFAULT_SEED))
+
+
 class ProviderError(RuntimeError):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
@@ -128,7 +138,8 @@ def _aistudio_call(user_prompt: str, model: str, max_tokens: int, timeout: float
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "response_mime_type": "application/json",
-            "temperature": 0.2,
+            "temperature": 0,
+            "seed": _seed(),
             "maxOutputTokens": max_tokens,
             "thinkingConfig": {"thinkingLevel": os.environ.get("JD_BUCKETIZE_REASONING", "minimal")},
         },
@@ -159,7 +170,8 @@ def _groq_call(user_prompt: str, model: str, max_tokens: int, timeout: float) ->
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}],
         "response_format": {"type": "json_object"},
         "max_tokens": max_tokens,
-        "temperature": 0.2,
+        "temperature": 0,
+        "seed": _seed(),
     }
     # gpt-oss reasoning tokens come out of max_tokens (and Groq's TPM); classification needs little of it
     body["reasoning_effort"] = os.environ.get("JD_BUCKETIZE_REASONING", "low")

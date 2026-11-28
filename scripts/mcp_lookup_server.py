@@ -383,11 +383,22 @@ def check_select(sql):
 def pg_connect_ro():
     import psycopg
     from psycopg.rows import dict_row
-    conn = psycopg.connect(host=os.environ.get("PGHOST", "localhost"), user="claude_ro",
-                           dbname=os.environ.get("TRACKER_PGDATABASE") or "resume", row_factory=dict_row,
-                           connect_timeout=10,
-                           options=f"-c default_transaction_read_only=on -c statement_timeout={QUERY_TIMEOUT_MS} "
-                                   f"-c idle_in_transaction_session_timeout=5000 -c lock_timeout=5000")
+    opts = dict(row_factory=dict_row, connect_timeout=10,
+                options=f"-c default_transaction_read_only=on -c statement_timeout={QUERY_TIMEOUT_MS} "
+                        f"-c idle_in_transaction_session_timeout=5000 -c lock_timeout=5000")
+    url = None
+    if not os.environ.get("TRACKER_PGDATABASE"):  # a named database (tests) always means local
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(REPO / ".env", override=False)
+        except Exception:  # noqa: BLE001 - fall back to local
+            pass
+        url = os.environ.get("RESUME_RO_URL")  # the live (Neon) database, read-only role resume_ro
+    if url:
+        conn = psycopg.connect(url, **opts)
+    else:
+        conn = psycopg.connect(host=os.environ.get("PGHOST", "localhost"), user="claude_ro",
+                               dbname=os.environ.get("TRACKER_PGDATABASE") or "resume", **opts)
     conn.read_only = True  # BEGIN READ ONLY; autocommit stays off, so the whole call is one such transaction
     return conn
 

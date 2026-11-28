@@ -2,8 +2,9 @@
 
 `render()` writes `Application_Tracker.md` (only when CUTOVER is True) or
 `Application_Tracker_PREVIEW.md` in the Job_Search directory. A hand-edit guard compares the
-file's sha256 with the last `tracker.render_log` entry for that path and refuses to overwrite a
-changed file unless forced. Output is deterministic for a given database, `today` and `now`.
+file's sha256 with every `tracker.render_log` entry for that file name (any machine's path) and
+refuses to overwrite a file that matches none of them, unless forced; a stale earlier render is
+overwritten. Output is deterministic for a given database, `today` and `now`.
 """
 import difflib
 import hashlib
@@ -167,14 +168,21 @@ def render(conn, job_dir=None, *, vault_dir=None, preview=False, force=False, to
     text = render_text(conn, preview=is_preview, today=today, now=now)
     data = text.encode("utf-8")
     if path.exists() and not force:
+        # Safe to overwrite when the file on disk is ANY earlier render of this view, on any machine: an
+        # older clone (a cloud session, the Vostro before its pull) holds a stale render, not a hand edit
+        # (2026-11-28). Paths differ per machine, so match the file name. A hand edit matches no render.
         current = path.read_bytes()
-        last = conn.execute("SELECT sha256 FROM tracker.render_log WHERE path = %s "
-                            "ORDER BY rendered_at DESC LIMIT 1", [str(path)]).fetchone()
-        if last is None or last["sha256"] != _sha(current):
+        known = conn.execute("SELECT 1 FROM tracker.render_log WHERE sha256 = %s "
+                             "AND (path = %s OR right(path, %s) = %s) LIMIT 1",
+                             [_sha(current), str(path), len(path.name) + 1, "/" + path.name]).fetchone()
+        if known is None:
             diff = "".join(difflib.unified_diff(
                 current.decode("utf-8", "replace").splitlines(True), text.splitlines(True),
                 fromfile=f"{path.name} (on disk)", tofile=f"{path.name} (would write)"))
-            why = "no render_log entry for this file" if last is None else "file changed since last render"
+            seen = conn.execute("SELECT 1 FROM tracker.render_log WHERE path = %s OR right(path, %s) = %s LIMIT 1",
+                                [str(path), len(path.name) + 1, "/" + path.name]).fetchone()
+            why = ("no render_log entry for this file" if seen is None
+                   else "file matches no earlier render (edited by hand?)")
             return RenderResult(path, "refused", diff, preview=is_preview, notes=[why])
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")

@@ -155,6 +155,34 @@ def test_hand_edit_guard(conn, jd):
     assert n == 3
 
 
+def test_stale_earlier_render_is_overwritten(conn, jd):
+    """An older clone holds an earlier render (another machine rendered since): not a hand edit."""
+    _app(conn)
+    r1 = render.render(conn, jd, force=True)
+    old = r1.path.read_bytes()
+    conn.execute("INSERT INTO tracker.render_log (path, sha256) VALUES (%s, %s)",
+                 ["/elsewhere/Job_Search/" + r1.path.name, "0" * 64])  # another machine's newer render
+    r1.path.write_bytes(old)
+    assert render.render(conn, jd).status == "written"
+
+
+def test_earlier_render_from_another_path_is_overwritten(conn, jd):
+    """The cloud clone lives at a different path; its file matches a render logged under the Vostro path."""
+    _app(conn)
+    r1 = render.render(conn, jd, force=True)
+    conn.execute("UPDATE tracker.render_log SET path = %s", ["/mnt/c/vault/Job_Search/" + r1.path.name])
+    assert render.render(conn, jd).status == "written"
+
+
+def test_hand_edit_still_refused_with_history(conn, jd):
+    _app(conn)
+    r1 = render.render(conn, jd, force=True)
+    render.render(conn, jd)
+    r1.path.write_text(r1.path.read_text() + "\nmy hand edit\n")
+    res = render.render(conn, jd)
+    assert res.status == "refused" and "edited by hand" in res.notes[0]
+
+
 def test_existing_unlogged_file_refused(conn, jd):
     (jd / render.PREVIEW_NAME).write_text("someone else's file")
     assert render.render(conn, jd).status == "refused"

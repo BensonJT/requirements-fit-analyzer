@@ -472,3 +472,23 @@ def test_closed_report(conn, jd, capsys):
     (jd / render.CLOSED_NAME).write_text("x")
     run(capsys, "note", "1", "hi")
     assert (jd / render.CLOSED_NAME).read_text() == "x"
+
+
+def test_show_prints_posting_url_and_check_open_reads_it(conn, jd, capsys, monkeypatch):
+    """Backlog #304: trk show prints the posting URL (fit_snapshot, else the notes' first link); check-open
+    asks the ATS about that URL and writes nothing."""
+    url = "https://acme.wd1.myworkdayjobs.com/Acme/job/Remote/Analyst_R1"
+    conn.execute("INSERT INTO jobs.fit_snapshot (posting_id, url) VALUES (%s, %s)", [PID, url])
+    a = _app(conn, posting_id=PID)
+    b = _app(conn, company="Beta LLC", notes="from an alert: https://beta.example.com/jobs/9.")
+    assert f"posting_url      {url}" in run(capsys, "show", str(a["app_id"]))[1]
+    assert "https://beta.example.com/jobs/9\n" in run(capsys, "show", str(b["app_id"]))[1]
+    seen = []
+    monkeypatch.setattr(cli.reqstatus, "check", lambda u: seen.append(u) or
+                        cli.reqstatus.ReqStatus("open", "canApply=True", "https://api"))
+    events = conn.execute("SELECT count(*) AS n FROM tracker.event").fetchone()["n"]
+    rc, out, _ = run(capsys, "check-open", str(a["app_id"]))
+    assert rc == 0 and "Acme Corp: open" in out and seen == [url]
+    assert run(capsys, "check-open", str(a["app_id"]), "--url", "https://x.example/1")[0] == 0
+    assert seen[-1] == "https://x.example/1"
+    assert conn.execute("SELECT count(*) AS n FROM tracker.event").fetchone()["n"] == events

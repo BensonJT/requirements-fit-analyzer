@@ -9,7 +9,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-from backend.tracker import db, folders, gsheet, render, store
+from backend.tracker import db, folders, gsheet, render, reqstatus, store
 from backend.tracker.store import TrackerError
 
 EDIT_OPTIONS = {   # argparse dest -> (flag, store field)
@@ -138,6 +138,19 @@ def cmd_show(conn, a):
         elif e["kind"] == "created":
             detail = f"status {e['status']} ({e['status_date']})"
         print(f"  {e['at']:%Y-%m-%d %H:%M}  {e['kind']:<8} {e['actor']:<14} {detail}")
+
+
+def cmd_check_open(conn, a):
+    """Read-only: ask the employer's ATS whether the row's posting still takes applications (backlog #304)."""
+    row = store.get(conn, a.app_id)
+    if row is None:
+        raise TrackerError(f"no application with app_id {a.app_id}")
+    url = a.url or row["posting_url"]
+    r = reqstatus.check(url)
+    print(f"#{row['app_id']} {row['company']}: {r.state}  ({r.detail})")
+    print(f"  posting  {url or '(none)'}")
+    if r.api_url:
+        print(f"  checked  {r.api_url}")
 
 
 def cmd_set(conn, a):
@@ -402,7 +415,10 @@ statuses:
 everyday use:
   trk ls                               open applications (--closed, --all, --status S)
   trk find capital one                 search; every term must match (company, role, req, posting, id)
-  trk show 330                         one application: fields, contacts, full history
+  trk show 330                         one application: fields (posting_url included), contacts, full history
+  trk check-open 330                   is the posting still open? asks Workday (canApply, postingEndDate) or
+                                       Oracle Cloud; prints open / closed / unknown and changes nothing
+                                       (--url U checks another link; other ATSs answer unknown)
   trk add --company Acme --role "Sr BI Analyst" --req R123 --posting <20-hex id>
                                        new row; status built makes Applications/Company_RoleSlug_Req/
   trk add --company Acme --role X --status passed --folder none
@@ -470,6 +486,15 @@ def build_parser():
     p = sub.add_parser("show", help="one application: fields, contacts, history")
     p.add_argument("app_id", type=int, help="the tracker row's ID (trk ls / trk find)")
     p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("check-open", help="is the posting still open? (Workday / Oracle Cloud JSON; read-only)",
+                       description="Ask the employer's ATS whether the row's posting still takes applications: "
+                                   "Workday's cxs endpoint (canApply, postingEndDate) or Oracle Cloud's recruiting "
+                                   "endpoint. Prints open, closed or unknown. Changes nothing; record a close "
+                                   "yourself with trk set.")
+    p.add_argument("app_id", type=int, help="the tracker row's ID (trk ls / trk find)")
+    p.add_argument("--url", help="check this posting URL instead of the row's")
+    p.set_defaults(fn=cmd_check_open)
 
     p = sub.add_parser("set", parents=[nr], help="change status")
     p.add_argument("app_id", type=int, help="the tracker row's ID (trk ls / trk find)")

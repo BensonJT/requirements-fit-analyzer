@@ -4,7 +4,8 @@
 Design: DESIGN_tracker_db.md section 7. Replaces jobs.fit_snapshot and jobs.decisions wholesale in ONE
 transaction (the swap is atomic, but TRUNCATE holds an exclusive lock, so readers wait for the load's few
 seconds; lock_timeout 60 s and statement_timeout 10 min keep a stuck lock from hanging the launcher),
-records a jobs.snapshot_run row, then CLUSTERs and ANALYZEs. DuckDB is opened read-only; Postgres is the database `resume` unless --db says
+records a jobs.snapshot_run row, then CLUSTERs and ANALYZEs when it connects as the table owner
+(the nightly resume_app role is not; db/pg/017 grants it TRUNCATE). DuckDB is opened read-only; Postgres is the database `resume` unless --db says
 otherwise.
 
     .venv/bin/python scripts/pg_snapshot.py [--duckdb db/jobsearch.duckdb] [--db NAME]
@@ -171,10 +172,16 @@ def load(pg, snap, decs, t0, source):
                     cp.write_row(row)
         pg.execute("INSERT INTO jobs.snapshot_run (rows, decisions, seconds, source) VALUES (%s, %s, %s, %s)",
                    [len(snap), len(decs), round(time.time() - t0, 2), source])
-    # autocommit connection, outside any transaction block: CLUSTER is allowed here
-    pg.execute("CLUSTER jobs.fit_snapshot USING fit_snapshot_pkey")
-    pg.execute("ANALYZE jobs.fit_snapshot")
-    pg.execute("ANALYZE jobs.decisions")
+    # CLUSTER and ANALYZE need table ownership (PostgreSQL 16, Neon). The nightly run connects as resume_app,
+    # which is not the owner: skip both then; autovacuum analyzes after the bulk load, and the table is a few
+    # thousand rows, so physical order hardly matters (2026-12-02, the first run on Neon).
+    owns = pg.execute("SELECT pg_has_role(current_user, tableowner, 'USAGE') AS owns FROM pg_tables "
+                      "WHERE schemaname = 'jobs' AND tablename = 'fit_snapshot'").fetchone()
+    if owns and (owns["owns"] if isinstance(owns, dict) else owns[0]):
+        # autocommit connection, outside any transaction block: CLUSTER is allowed here
+        pg.execute("CLUSTER jobs.fit_snapshot USING fit_snapshot_pkey")
+        pg.execute("ANALYZE jobs.fit_snapshot")
+        pg.execute("ANALYZE jobs.decisions")
 
 
 def run(duckdb_path, dbname=None):

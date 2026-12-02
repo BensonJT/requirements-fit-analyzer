@@ -20,7 +20,7 @@ import re
 import threading
 import time
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -1823,7 +1823,9 @@ def _rmk_page(html, host):
         out.append(N.base(
             req_id=m.group(1),
             title=title,
-            url=host + href if href.startswith("/") else href,
+            # urljoin, not host + href: a host with a path (EY: careers.ey.com/ey) gets rooted hrefs
+            # (/ey/job/...), and concatenating doubled the path into an error page (2026-12-02).
+            url=urljoin(host + "/", href),
             location_primary=loc,
             locations=N.locations_json([loc]),
             country=_rmk_country(loc, country),

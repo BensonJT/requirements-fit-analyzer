@@ -1643,6 +1643,20 @@ def test_rmk_pages_with_country_facet_and_flags_short_pull(monkeypatch):
         pass
 
 
+def test_rmk_page_urls_with_a_path_in_the_host():
+    """EY's registry host carries a path (careers.ey.com/ey) and its hrefs are rooted (/ey/job/...):
+    the posting URL must not double the path (2026-12-02: all 804 EY detail fetches hit the error page)."""
+    html = ('<span>Results <b>1 – 1</b> of <b>1</b></span><table><tbody><tr class="data-row">'
+            '<td><a class="jobTitle-link" href="/ey/job/Atlanta-Analyst-GA-30309/1453590933/">Analyst</a></td>'
+            '<td class="colLocation"><span class="jobLocation">Atlanta, GA, US</span></td></tr></tbody></table>')
+    _, out = A._rmk_page(html, "https://careers.ey.com/ey")
+    assert out[0]["url"] == "https://careers.ey.com/ey/job/Atlanta-Analyst-GA-30309/1453590933/"
+    _, out = A._rmk_page(html.replace("/ey/job/", "/job/"), "https://careers.example.com")
+    assert out[0]["url"] == "https://careers.example.com/job/Atlanta-Analyst-GA-30309/1453590933/"
+    _, out = A._rmk_page(html.replace('href="/ey', 'href="https://other.example.com/ey'), "https://careers.ey.com/ey")
+    assert out[0]["url"].startswith("https://other.example.com/ey/job/")
+
+
 def test_rmk_detail_reads_microdata():
     html = """<span itemprop="jobLocation"><meta itemprop="addressLocality" content="Addison">
     <meta itemprop="addressRegion" content="TX"><meta itemprop="addressCountry" content="US"></span>

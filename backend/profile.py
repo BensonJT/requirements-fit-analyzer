@@ -57,14 +57,17 @@ JUNIOR_TITLE_TERMS = [
 # "associate" is junior unless it is Associate Director / Associate Partner.
 ASSOCIATE_OK = ["associate director", "associate partner", "associate vice president"]
 
-# Off-lane titles: sales/revenue ops (profile exclusion), frontline, clinical, plant floor.
+# Off-lane titles: sales/revenue ops (profile exclusion), frontline, clinical, plant trades.
+# "plant ", "manufacturing" and "production " were removed 2026-12-02: a manufacturer's corporate CI or
+# transformation title ("Manufacturing Business Transformation Manager") is judged on its duties, and
+# plant-floor CI is a weaker fit that discipline_rule flags, not a reject (fit_screen_rules.md).
 OFF_LANE_TITLE_TERMS = [
     "sales", "account manager", "account executive", "revenue operations", "revops",
     "go-to-market", "gtm", "business development", "customer success",
     "nurse", " rn ", "physician", "clinical", "pharmacist", "therapist",
     "driver", "store ", "retail", "restaurant", "cashier", "barista",
     "warehouse", "forklift", "maintenance", "mechanic", "welder", "machinist",
-    "plant ", "manufacturing", "production ", "quality engineer", "quality inspector",
+    "quality engineer", "quality inspector",
     "cell therapy", "chemical", "packaging", "teacher", "coach ", "counselor",
     "software engineer", "developer", "devops", "site reliability",
     "product manager", "product owner", " ux ", "sox ", "audit", "case reviewer",
@@ -101,7 +104,8 @@ PLANT_DISCIPLINE_TERMS = [
     "site leader", "plm", "fab ",
 ]
 
-# Hard-avoid industries (profile): tobacco, gambling, manufacturing, industrial chemicals.
+# Hard-avoid industries (profile): tobacco, gambling, industrial chemicals. Manufacturing left the list
+# 2026-12-02: a manufacturer's role is judged by its duties, never by the employer.
 HARD_AVOID_INDUSTRY_TERMS = ["tobacco", "casino", "gambling", "sportsbook", "betting", "vape"]
 
 # Clearance-gated titles -- flagged, since an active clearance is required.

@@ -135,7 +135,7 @@ def test_discipline_rule_branches():
     r, f, _ = rules.discipline_rule("Process Engineer", "Support the manufacturing plant and production line yield.")
     assert r == ["different discipline (plant/industrial: manufacturing)"] and f == []
     r, f, _ = rules.discipline_rule("Continuous Improvement Lead", "Drive the shop floor of our manufacturing plant.")
-    assert r == ["plant-floor scope (shop floor)"]
+    assert r == [] and f == ["weaker fit: plant-floor CI (shop floor) -- read REQUIRED quals"]
     r, f, _ = rules.discipline_rule("Process Excellence Director",
                                     "Improve approval workflows and cycle time with stakeholders in manufacturing.")
     assert r == [] and f == ["plant vocabulary (manufacturing) -- read REQUIRED quals"]

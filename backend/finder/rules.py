@@ -233,7 +233,9 @@ def discipline_rule(title: str, text: str) -> RuleResult:
     if engineer and plant and len(plant) > len(lane):
         return [f"different discipline (plant/industrial: {plant[0]})"], [], notes
     if len(plant) >= 3 and len(plant) > len(lane):
-        return [f"plant-floor scope ({plant[0]})"], [], notes
+        # 2026-12-02: a flag, not a reject. Plant-floor CI (Kaizen events, Lean on production lines) is a
+        # weaker fit, not an impossible one; the user decides (fit_screen_rules.md, manufacturers).
+        return [], [f"weaker fit: plant-floor CI ({plant[0]}) -- read REQUIRED quals"], notes
     if plant:
         return [], [f"plant vocabulary ({plant[0]}) -- read REQUIRED quals"], notes
     if engineer and not text:

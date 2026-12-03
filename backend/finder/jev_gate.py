@@ -134,21 +134,20 @@ def limit_new(con, rows: list, *, facts=None, limit: int = JEV_MAX_NEW_PER_RUN, 
 
 def reusable_ids(con, wanted: dict, pv: str) -> set:
     """Rows in `wanted` ({pid: tier}) whose stored review is kept instead of re-sent under `pv`.
-    2026-10-28 (user's call): a fact-sheet edit re-keys prompt_version, which made every stored review look stale
-    (527 re-reviews queued, ~$0.95). A review of the same JD under an OLDER prompt_version with a passed required
-    bar stays in force -- except the rows it demotes or sends to check: a fact change can only rescue those, so
-    they are reviewed again, and only once `pv` has passed its own bar (until then a new review could not
-    demote, and would silently undo a demotion that still stands)."""
+    2026-12-03 (user's call, budget): Jev reads each job description ONCE. Any stored canonical review of the
+    posting's CURRENT JD, under any older prompt_version (passed bar or not, drifted or not), stays final: a
+    fact-sheet, question or model change never re-sends a posting Jev already read. Only a new posting, or one
+    whose JD text changed (a new description_hash), is reviewed. Before this, every such change re-reviewed
+    hundreds of unchanged JDs (11/1-3: 735, 11/19-20: 294, 11/25-26: 295, each day at the 10M-token cap); the
+    10-28 rule still re-sent every demoted / check row once the new version passed its bar. Demotions now stand
+    as reviewed; a review under a version with no passed bar stays 'Not acted on'."""
     if not wanted:
         return set()
-    older = {r[0] for r in con.execute("""
-        SELECT j.posting_id FROM vw_jev_latest j JOIN vw_jev_bar b ON b.prompt_version = j.prompt_version
-        WHERE b.required_passed AND j.prompt_version <> ? AND j.posting_id IN (SELECT unnest(?::VARCHAR[]))""",
+    return {r[0] for r in con.execute("""
+        SELECT DISTINCT r.posting_id FROM jev_reviews r
+        JOIN postings p ON p.posting_id = r.posting_id AND coalesce(p.description_hash, '') = r.description_hash
+        WHERE r.run_tag = '' AND r.prompt_version <> ? AND r.posting_id IN (SELECT unnest(?::VARCHAR[]))""",
         [pv, list(wanted)]).fetchall()}
-    current = con.execute("SELECT required_passed FROM vw_jev_bar WHERE prompt_version = ?", [pv]).fetchone()
-    if older and current and current[0]:
-        older -= set(demotions(con, {pid: wanted[pid] for pid in older}))
-    return older
 
 
 def subset_postings(con, ids: list) -> list:
@@ -181,7 +180,7 @@ def run_over_top(con, *, facts=None, live_ok: bool = False, transport=None, slee
     log(f"Jev gate: {len(wanted)} row(s) in the review set ({sum(1 for t in wanted.values() if t == 'apply')} "
         f"apply / {sum(1 for t in wanted.values() if t == 'review')} review / "
         f"{sum(1 for t in wanted.values() if t == 'eligible')} other eligible), {len(exempt)} adjudicated exempt, "
-        f"{len(reused)} kept from an earlier passed prompt_version, "
+        f"{len(reused)} already reviewed (kept, never re-sent), "
         f"{len(rows)} with a JD to send or skip as cached, {len(held)} held for the next run "
         f"(over {JEV_MAX_NEW_PER_RUN} new reviews)")
     if not rows:
@@ -337,8 +336,8 @@ def ensure_required_bar(con, *, facts=None, live_ok: bool = False, transport=Non
     required result dict, or None (already measured, not live, or failed -- logged, never raised).
     2026-10-30 (user's call): when only the fact sheet changed (same jev.prompt_base as a measured version), the
     bar is carried over from that version instead (inherit_required_bar) and the gold set is not re-run; the
-    re-review of earlier demotions (reusable_ids) is the only spend. A change to the questions, model or caps
-    still re-measures."""
+    fact change costs nothing (2026-12-03: reusable_ids no longer re-reviews earlier demotions). A change to the
+    questions, model or caps still re-measures the gold set (~5M tokens), but never re-reviews postings."""
     from . import jev, jev_eval
     from datetime import datetime, timezone
     endpoint = jev.endpoint_from_env()
@@ -405,5 +404,5 @@ def inherit_required_bar(con, pv: str, *, log=print) -> Optional[dict]:
     run_id = datetime.now(timezone.utc).strftime("jev-inherit-%Y%m%dT%H%M%SZ")
     store.insert_jev_eval(con, run_id=run_id, prompt_version=pv, family="required", n=n, metrics=metrics,
                           passed=True, reason=reason)
-    log(f"Jev gate: required bar at {pv}: PASSED, {reason} -- no gold run; earlier demotions are re-reviewed")
+    log(f"Jev gate: required bar at {pv}: PASSED, {reason} -- no gold run, no re-reviews")
     return {"passed": True, "reason": reason, "inherited_from": src_pv}

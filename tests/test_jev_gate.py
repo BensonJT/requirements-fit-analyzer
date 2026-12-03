@@ -196,12 +196,12 @@ def test_run_over_top_sends_the_subset_minus_adjudicated_and_never_fails_the_rep
     logs = []
     summary = jev_gate.run_over_top(con, facts=[], live_ok=True, log=logs.append)
     assert summary.stopped_by_error == "run failed (RuntimeError)"     # 2026-10-28: reported, still never raised
-    # 2026-10-28: the four rows reviewed under the older passed PV are kept, not re-sent (the current
-    # prompt_version has no passed bar, so not even their demotions are re-reviewed)
-    assert set(sent) == {"keep-unevaluated-pv", "keep-no-review"}
+    # 2026-12-03: every row Jev already reviewed (same JD, any older prompt_version, passed bar or not) is kept,
+    # never re-sent; only the row with no review at all goes out
+    assert set(sent) == {"keep-no-review"}
     assert "exempt-human" not in sent
     assert any("7 row(s) in the review set (6 apply / 1 review / 0 other eligible), 1 adjudicated exempt, "
-               "4 kept from an earlier passed prompt_version, 2 with a JD to send or skip as cached, 0 held" in l
+               "5 already reviewed (kept, never re-sent), 1 with a JD to send or skip as cached, 0 held" in l
                for l in logs)
     assert any("run failed (RuntimeError: cap reached)" in l for l in logs)
     con.close()
@@ -394,19 +394,23 @@ def test_ensure_required_bar_does_not_score_a_gold_set_that_stopped_early(tmp_pa
     con.close()
 
 
-def test_reusable_ids_keeps_older_passed_reviews_and_resends_their_demotions_once_the_bar_passes(tmp_path):
+def test_reusable_ids_never_re_sends_a_jd_jev_already_read(tmp_path):
+    """2026-12-03 (user's call, budget): any stored review of the posting's current JD stays final."""
     con = _fixture(tmp_path)
     wanted = {pid: t for pid, t in jev_gate.review_subset_ids(con).items() if pid != "exempt-human"}
-    # the current prompt_version has no passed bar: every older passed review is kept, demotions included
-    assert jev_gate.reusable_ids(con, wanted, "pv-current") == {"keep-meets", "demote-fails", "demote-all-wrong",
-                                                                "review-demote"}
-    # once it passes, the rows the older reviews demote are reviewed again; the rest stay kept
+    every_reviewed = {"keep-meets", "demote-fails", "demote-all-wrong", "review-demote", "keep-unevaluated-pv"}
+    # the current prompt_version has no passed bar: every older review is kept, demotions included
+    assert jev_gate.reusable_ids(con, wanted, "pv-current") == every_reviewed
+    # once it passes, nothing changes: demotions are NOT re-reviewed any more
     store.insert_jev_eval(con, run_id="r2", prompt_version="pv-current", family="required", n=115, metrics={},
                           passed=True, reason="test")
-    assert jev_gate.reusable_ids(con, wanted, "pv-current") == {"keep-meets"}
+    assert jev_gate.reusable_ids(con, wanted, "pv-current") == every_reviewed
     # a review under the current prompt_version is never "reused": jev.run's own cache skips it
-    assert jev_gate.reusable_ids(con, wanted, PV) == set()
+    assert jev_gate.reusable_ids(con, wanted, PV) == {"keep-unevaluated-pv"}
     assert jev_gate.reusable_ids(con, {}, "pv-current") == set()
+    # a changed JD (new description_hash) is a new posting to Jev: it is sent again
+    con.execute("UPDATE postings SET description_hash = 'changed' WHERE posting_id = 'keep-meets'")
+    assert "keep-meets" not in jev_gate.reusable_ids(con, wanted, "pv-current")
     con.close()
 
 
@@ -448,9 +452,9 @@ def test_fact_only_change_inherits_the_bar_without_a_gold_run(tmp_path, monkeypa
     assert any("no gold run" in l for l in logs)
     # measured now: the next run does nothing
     assert jev_gate.ensure_required_bar(con, facts=[], live_ok=True, log=logs.append) is None
-    # and the older version's demotions are re-reviewed at once (the bar under pv-new has passed)
+    # and the older version's demotions stand: nothing is re-reviewed (2026-12-03)
     wanted = {pid: t for pid, t in jev_gate.review_subset_ids(con).items() if pid != "exempt-human"}
-    assert "demote-fails" not in jev_gate.reusable_ids(con, wanted, "pv-new")
+    assert "demote-fails" in jev_gate.reusable_ids(con, wanted, "pv-new")
     con.close()
 
 

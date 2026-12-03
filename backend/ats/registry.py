@@ -22,6 +22,7 @@ place-scoped) -- see backend/ats/store.py's posting_id / record_bridge_board for
 """
 import csv
 import os
+import sys
 
 from dotenv import load_dotenv
 
@@ -44,6 +45,23 @@ from .adapters import IMPLEMENTED_PLATFORMS  # the platforms that have a working
 # don't waste a request finding out.
 SKIP_SOURCES = {"unresolved"}
 
+# The only values `track` may hold (blank = fit). Anything else matched neither sweep filter, so the
+# board vanished without a word: an unquoted comma in Docusign's notes spilled into `track` and hid
+# that board from 2026-11-27 to 12-02 (backlog #321).
+VALID_TRACKS = {"fit", "bridge"}
+
+
+def _row_problem(row):
+    """Why a registry row can't be trusted, or None. csv.DictReader puts surplus fields under the
+    key None, which is how an unquoted comma shows up."""
+    if row.get(None):
+        return (f"{len(row[None])} extra field(s) (an unquoted comma? quote the notes); "
+                f"track={(row.get('track') or '').strip()!r}")
+    track = (row.get("track") or "").strip().lower()
+    if track and track not in VALID_TRACKS:
+        return f"track={track!r} is not one of {sorted(VALID_TRACKS)}"
+    return None
+
 
 def _read_csv_rows(path):
     if not os.path.exists(path):
@@ -61,8 +79,14 @@ def _read_csv_rows(path):
     return rows
 
 
-def load_registry(implemented_only=True, include_unresolved=False):
-    """Returns a deduped list of registry row dicts, normalized to one schema."""
+def load_registry(implemented_only=True, include_unresolved=False, warn=None):
+    """Returns a deduped list of registry row dicts, normalized to one schema.
+
+    A malformed row (surplus fields, or a `track` outside VALID_TRACKS) is skipped with a loud
+    warning through `warn` (default: stderr), never dropped silently."""
+    if warn is None:
+        def warn(msg):
+            print(msg, file=sys.stderr)
     seen = {}
     ordered = []
 
@@ -70,6 +94,10 @@ def load_registry(implemented_only=True, include_unresolved=False):
         for row in _read_csv_rows(path):
             key = row["employer"].strip().lower()
             if key in seen:
+                continue
+            problem = _row_problem(row)
+            if problem:
+                warn(f"REGISTRY ROW SKIPPED: {row['employer'].strip()}: {problem} ({path})")
                 continue
             source = (row.get("source") or "").strip().lower()
             if not include_unresolved and source in SKIP_SOURCES:

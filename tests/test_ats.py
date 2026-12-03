@@ -2773,3 +2773,24 @@ def test_csod_short_board_is_truncated_and_unread_board_raises(monkeypatch):
     import pytest
     with pytest.raises(RuntimeError):
         A.list_jobs(row)
+
+
+# ---------------------------------------------------------------- registry
+def test_registry_skips_bad_track_and_unquoted_comma_loudly(tmp_path, monkeypatch):
+    """Backlog #321: a junk `track` (e.g. an unquoted comma in notes) used to drop the board silently."""
+    from backend.ats import registry as R
+    csv_path = tmp_path / "ats_registry.csv"
+    csv_path.write_text(
+        "employer,platform,identifier_1,identifier_2,identifier_3,live_count,source,notes,track\n"
+        "Good,greenhouse,good,,,1,verified,fine,\n"
+        "Bridge,greenhouse,br,,,1,verified,fine,Bridge\n"
+        "Spill,greenhouse,sp,,,1,verified,one, two,\n"
+        "Typo,greenhouse,ty,,,1,verified,fine,fitt\n",
+        encoding="utf-8")
+    monkeypatch.setattr(R, "REGISTRY_CSV", str(csv_path))
+    warnings = []
+    rows = R.load_registry(implemented_only=False, warn=warnings.append)
+    assert [(r["employer"], r["track"]) for r in rows] == [("Good", "fit"), ("Bridge", "bridge")]
+    assert len(warnings) == 2
+    assert "Spill" in warnings[0] and "unquoted comma" in warnings[0]
+    assert "Typo" in warnings[1] and "'fitt'" in warnings[1]

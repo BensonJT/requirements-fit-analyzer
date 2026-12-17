@@ -643,11 +643,85 @@ def lever_jobs(row, max_pages=None):
 
 
 # ================================================================ Ashby
+# The public posting API (api.ashbyhq.com/posting-api/job-board/<org>) carries every JD in one call,
+# but an org can switch it off: EvenUp (2026-12-16) answers 404 there while jobs.ashbyhq.com/evenup
+# lists 45 jobs. The hosted page itself reads the non-user GraphQL endpoint, so a 404 falls back to
+# it: the board query lists postings without a JD, and `ashby_detail` fetches each JD (one GraphQL
+# call per posting, through the normal budgeted detail stage).
+ASHBY_GQL = "https://jobs.ashbyhq.com/api/non-user-graphql"
+_ASHBY_BOARD_Q = ("query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) { "
+                  "jobBoard: jobBoardWithTeams(organizationHostedJobsPageName: $organizationHostedJobsPageName) { "
+                  "teams { id name } jobPostings { id title teamId locationName workplaceType employmentType "
+                  "secondaryLocations { locationName } compensationTierSummary } } }")
+_ASHBY_POSTING_Q = ("query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) { "
+                    "jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, "
+                    "jobPostingId: $jobPostingId) { id title descriptionHtml publishedDate "
+                    "compensationTierSummary } }")
+
+
+def _ashby_gql(c, op, query, variables):
+    d = _request(c, "POST", f"{ASHBY_GQL}?op={op}",
+                 json={"operationName": op, "variables": variables, "query": query}).json()
+    if d.get("errors"):
+        raise RuntimeError(f"Ashby GraphQL {op}: {str(d['errors'])[:160]}")
+    return d.get("data") or {}
+
+
+def _ashby_gql_jobs(c, row):
+    org = row["identifier_1"]
+    board = _ashby_gql(c, "ApiJobBoardWithTeams", _ASHBY_BOARD_Q,
+                       {"organizationHostedJobsPageName": org}).get("jobBoard")
+    if not board:
+        # Never return [] for an unread board: the close pass would take every posting down.
+        raise RuntimeError(f"{row['employer']}: Ashby posting API 404 and no GraphQL job board for {org!r}")
+    teams = {t.get("id"): t.get("name") for t in board.get("teams") or []}
+    out = []
+    for j in board.get("jobPostings") or []:
+        loc = j.get("locationName")
+        secondary = [s.get("locationName") for s in (j.get("secondaryLocations") or []) if isinstance(s, dict)]
+        pay = N.pay_from_text(j.get("compensationTierSummary"))
+        out.append(N.base(
+            req_id=j.get("id"),
+            title=j.get("title"),
+            url=f"https://jobs.ashbyhq.com/{quote(org, safe='')}/{j.get('id')}",
+            location_primary=loc,
+            locations=N.locations_json([loc] + secondary),
+            workplace_type=N.workplace_type(j.get("workplaceType"), loc, *secondary),
+            employment_type=N.employment_type(j.get("employmentType")),
+            job_family=teams.get(j.get("teamId")),
+            pay_min=pay[0] if pay else None, pay_max=pay[1] if pay else None,
+            pay_interval=pay[2] if pay else None, pay_source="text" if pay else None,
+            raw_json=N.raw({**j, "_source": "graphql"}),
+        ))
+    return out
+
+
+def ashby_detail(row, posting):
+    """JD for a posting listed through the GraphQL fallback. A null jobPosting means it was taken down."""
+    with client() as c:
+        p = _ashby_gql(c, "ApiJobPosting", _ASHBY_POSTING_Q,
+                       {"organizationHostedJobsPageName": row["identifier_1"],
+                        "jobPostingId": posting["req_id"]}).get("jobPosting")
+    if not p:
+        raise Gone(f"Ashby posting {posting['req_id']} not on {row['identifier_1']}")
+    text = N.html_to_text(p.get("descriptionHtml"))
+    pay = N.pay_from_text(p.get("compensationTierSummary")) or N.pay_from_text(text)
+    return dict(
+        description_text=text,
+        posted_at=N.parse_date(p.get("publishedDate")),
+        pay_min=pay[0] if pay else None, pay_max=pay[1] if pay else None,
+        pay_interval=pay[2] if pay else None, pay_source="text" if pay else None,
+    )
+
+
 def ashby_jobs(row, max_pages=None):
     org = quote(row["identifier_1"], safe="")
     url = f"https://api.ashbyhq.com/posting-api/job-board/{org}"
     with client() as c:
-        data = _request(c, "GET", url).json()
+        try:
+            data = _request(c, "GET", url).json()
+        except Gone:                                    # 404/410: posting API switched off for this org
+            return _ashby_gql_jobs(c, row)
     out = []
     for j in data.get("jobs") or []:
         loc = j.get("location")
@@ -1949,7 +2023,7 @@ def _avature_country(*locs, state_codes=False):
 
 
 def _avature_date(value):
-    value = (value or "").strip()
+    value = re.sub(r"^posted\s*:?\s*", "", (value or "").strip(), flags=re.I)   # Synopsys: "Posted 07-Oct-2026"
     for fmt in ("%d-%b-%Y", "%b %d, %Y", "%Y-%m-%d"):
         try:
             return datetime.strptime(value, fmt).date()
@@ -1985,7 +2059,11 @@ def _avature_page(html):
         if loc_el is not None:
             loc = loc_el.get_text(" ", strip=True)
         else:   # Deloitte: "<span>Deloitte US</span> | <span>Business</span> | <span>Location</span>"
-            spans = art.select(".article__header__text__subtitle span")
+            # Synopsys (2026-12-16) puts only metadata there -- list-item-jobId / -hireType / -posted
+            # and separators -- and no location at all; the detail page fills it. Skip those spans,
+            # or the last one ("Posted 07-Oct-2026") was stored as the location.
+            spans = [s for s in art.select(".article__header__text__subtitle span")
+                     if not any(c.startswith("list-item-") or c == "separator" for c in (s.get("class") or []))]
             loc = spans[-1].get_text(" ", strip=True) if spans else None
         posted = art.select_one(".list-item-posted")
         title = a.get_text(" ", strip=True)
@@ -3326,6 +3404,7 @@ _DETAIL = {
     "icims": icims_detail,
     "ukg": ukg_detail,
     "precisionfederal": precisionfederal_detail,
+    "ashby": ashby_detail,             # only rows listed through the GraphQL fallback lack a JD
 }
 IMPLEMENTED_PLATFORMS = frozenset(_LIST)
 DETAIL_PLATFORMS = frozenset(_DETAIL)

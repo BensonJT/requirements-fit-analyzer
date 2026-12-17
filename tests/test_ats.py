@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from datetime import date, datetime
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from backend.ats import normalize as N  # noqa: E402
@@ -2794,3 +2795,76 @@ def test_registry_skips_bad_track_and_unquoted_comma_loudly(tmp_path, monkeypatc
     assert len(warnings) == 2
     assert "Spill" in warnings[0] and "unquoted comma" in warnings[0]
     assert "Typo" in warnings[1] and "'fitt'" in warnings[1]
+
+
+def test_avature_synopsys_subtitle_metadata_is_not_a_location():
+    """Synopsys (2026-12-16): the subtitle holds only Job ID / hire type / "Posted <date>" spans and no
+    location. The Deloitte fallback took the last span, so every row's location read "Posted 07-Oct-2026"."""
+    art = ('<article class="article article--result"><h3><a class="link" '
+           'href="https://synopsys.avature.net/careers/JobDetail/R-D-Engineering-Staff-Engineer-19196/19196">'
+           'Vulnerability Management Analyst</a></h3><div class="article__header__text__subtitle">'
+           '<span class="list-item-jobId">Job ID 19196</span><span class="separator">&bull;</span>'
+           '<span class="list-item-hireType">Employee</span><span class="separator">&bull;</span>'
+           '<span class="list-item-posted">Posted 07-Oct-2026</span></div></article>')
+    total, _floor, out = A._avature_page('<div aria-label="790 results"></div>' + art)
+    assert total == 790 and out[0]["req_id"] == "19196"
+    assert out[0]["location_primary"] is None and out[0]["country"] is None
+    assert out[0]["posted_at"] == date(2026, 10, 7)
+
+
+class _AshbyResp:
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+def test_ashby_posting_api_404_falls_back_to_graphql(monkeypatch):
+    """EvenUp (2026-12-16): the posting API 404s for an org that switched it off, while the hosted
+    board's GraphQL lists the jobs. The fallback lists them without a JD; ashby_detail fetches the JD."""
+    calls = []
+
+    def fake(c, method, url, **kw):
+        calls.append((method, url))
+        if "posting-api" in url:
+            raise A.Gone(f"404 {url}")
+        op = kw["json"]["operationName"]
+        if op == "ApiJobBoardWithTeams":
+            return _AshbyResp({"data": {"jobBoard": {
+                "teams": [{"id": "t1", "name": "Legal Operations"}],
+                "jobPostings": [{"id": "p1", "title": "Senior Manager, Discovery Operations", "teamId": "t1",
+                                 "locationName": "Remote - US", "workplaceType": "Remote",
+                                 "employmentType": "FullTime", "secondaryLocations": [],
+                                 "compensationTierSummary": "$199K – $270K • Offers Equity"}]}}})
+        assert op == "ApiJobPosting" and kw["json"]["variables"]["jobPostingId"] in ("p1", "gone")
+        if kw["json"]["variables"]["jobPostingId"] == "gone":
+            return _AshbyResp({"data": {"jobPosting": None}})
+        return _AshbyResp({"data": {"jobPosting": {"id": "p1", "descriptionHtml": "<p>Lead discovery ops.</p>",
+                                                   "publishedDate": "2026-09-17",
+                                                   "compensationTierSummary": "$199K – $270K"}}})
+
+    monkeypatch.setattr(A, "_request", fake)
+    row = {"employer": "EvenUp", "platform": "ashby", "identifier_1": "evenup"}
+    out = A.list_jobs(row)
+    assert [p["req_id"] for p in out] == ["p1"]
+    p = out[0]
+    assert p["url"] == "https://jobs.ashbyhq.com/evenup/p1" and p["job_family"] == "Legal Operations"
+    assert p["location_primary"] == "Remote - US" and p["description_text"] is None
+    assert "ashby" in A.DETAIL_PLATFORMS
+    d = A.fetch_detail(row, {"req_id": "p1"})
+    assert "Lead discovery ops." in d["description_text"] and d["posted_at"] == date(2026, 9, 17)
+    with pytest.raises(A.Gone):
+        A.fetch_detail(row, {"req_id": "gone"})
+
+
+def test_ashby_graphql_fallback_without_a_board_raises_not_empty(monkeypatch):
+    """An unread board must never come back as [] -- the close pass would take every posting down."""
+    def fake(c, method, url, **kw):
+        if "posting-api" in url:
+            raise A.Gone(f"404 {url}")
+        return _AshbyResp({"data": {"jobBoard": None}})
+
+    monkeypatch.setattr(A, "_request", fake)
+    with pytest.raises(RuntimeError):
+        A.list_jobs({"employer": "Nobody", "platform": "ashby", "identifier_1": "nobody"})

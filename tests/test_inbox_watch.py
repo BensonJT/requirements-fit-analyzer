@@ -201,3 +201,34 @@ def test_tie_prefers_the_single_open_row():
     assert iw.match_row(ans(1, ["screen"], req_id="R12345"), m, "", rows)[0]["app_id"] == 2
     rows[1]["status"] = "rejected"
     assert iw.match_row(ans(1, ["screen"], req_id="R12345"), m, "", rows)[0] is None
+
+
+BERKSHIRE = ("Hello! I am currently assisting Berkshire Hathaway in identifying mid-to-senior-level management "
+             "talent across sectors including investment, finance, and real estate. Having reviewed your "
+             "professional background, I believe your experience warrants further discussion.")
+
+
+def test_scam_check_flags_patterns_and_spares_real_recruiters():
+    li = msg(1, "messages-noreply@linkedin.com", "Explore New Career Opportunities")
+    assert iw.scam_check(ans(1, ["cold-inbound"], company="Berkshire Hathaway"), li, BERKSHIRE)
+    chat = iw.scam_check(ans(1, ["cold-inbound"], company="Acme", role="Analyst"), li,
+                         "Please add me on WhatsApp to continue.")
+    assert chat == ["asks to move to an off-platform chat"]
+    assert iw.scam_check(ans(1, ["cold-inbound"], suspect=True, scam_flags=["no role named"]), li, "hi") == \
+        ["no role named"]
+    real = ("I'm a recruiter at Contoso hiring a Senior Process Analyst (req 400777). Your Lean Six Sigma work "
+            "stood out. Are you free for a call Tuesday?")
+    assert iw.scam_check(ans(1, ["cold-inbound"], company="Contoso", role="Senior Process Analyst",
+                             req_id="400777"), msg(2, "jo@contoso.com", "Process role"), real) == []
+
+
+def test_scam_alert_drafts_no_reply(env):
+    mails = [msg(1, "messages-noreply@linkedin.com", "Explore New Career Opportunities")]
+    g = FakeGraph(mails, {mails[0]["id"]: BERKSHIRE})
+    answers = [ans(1, ["cold-inbound", "conversation-request"], company="Berkshire Hathaway",
+                   role="Mid-to-senior-level management talent", contact_name="Arpan Maity")]
+    res = iw.run(False, ol=g, rows=ROWS, runner=fake_runner(answers, []), now=NOW, job_dir=env)
+    assert res["alerts"] == 1
+    report = (env / "Inbox_Watch.md").read_text()
+    assert "Likely scam, no reply drafted: Arpan Maity claiming Berkshire Hathaway" in report
+    assert not (env / "Replies").exists()

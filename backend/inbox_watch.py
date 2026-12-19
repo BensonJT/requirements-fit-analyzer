@@ -62,6 +62,8 @@ SCHEMA = {
             "contact_title": {"type": "string"},
             "proposed_times": {"type": "string"},
             "reason": {"type": "string"},
+            "suspect": {"type": "boolean"},
+            "scam_flags": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["n", "classes", "company", "role", "req_id", "contact_name", "reason"],
     }}},
@@ -83,6 +85,14 @@ classes (one or more):
 Also extract company, role, req_id (requisition or job number), contact_name and contact_title (a real
 person, not a no-reply sender), proposed_times (any dates/times offered, verbatim), and a one-line reason.
 Use "" when a field is absent. Job-alert digests and "jobs you may like" are not-job.
+
+suspect: true when the outreach looks like a recruiting scam or impersonation, with each reason in scam_flags
+(short phrases). Red flags: a third party "assisting" a famous brand (Berkshire Hathaway, Amazon, BlackRock...)
+to find "talent" across broad or vague sectors; no named role, req number or hiring company contact; generic
+flattery that ignores the seeker's actual background; a push to WhatsApp, Telegram, Signal or text; any fee,
+equipment purchase, check, gift card or crypto; investment, trading or "mentorship group" angles; a recruiter
+writing from a free email address while claiming a large company. A real recruiter usually names the role
+and the client. Otherwise suspect is false and scam_flags is [].
 
 EMAILS:
 """
@@ -285,6 +295,38 @@ def classify(items: list[dict], runner=subprocess.run) -> list[dict]:
     return data["emails"]
 
 
+# ── scam screen ─────────────────────────────────────────────────────────────
+# Deterministic first: these patterns flag outreach on their own; the classifier's suspect verdict adds to them.
+HARD_FLAGS = (
+    (re.compile(r"\b(whats\s?app|telegram|signal app|wechat|text me at)\b", re.I), "asks to move to an off-platform chat"),
+    (re.compile(r"\b(registration|training|processing|onboarding|application) fee\b|\bgift cards?\b|"
+                r"\bpurchase (?:your )?(?:own )?equipment\b|\b(?:deposit|cash) (?:a|the) check\b|"
+                r"\b(?:crypto\w*|bitcoin|usdt)\b", re.I), "mentions a fee, check, gift card or crypto"),
+)
+SOFT_FLAGS = (
+    (re.compile(r"\b(?:assisting|helping|on behalf of|partnering with)\b.{0,60}?\b(?:identify\w*|recruit\w*|find\w*|"
+                r"source\w*)\b.{0,80}?\b(?:talent|candidates|professionals)\b", re.I | re.S),
+     "a third party recruiting 'talent' for a brand"),
+    (re.compile(r"\b(?:across|in) (?:various |multiple |several )?(?:sectors|industries)\b", re.I), "vague, broad sectors"),
+)
+FREE_MAIL = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "aol.com", "proton.me", "icloud.com")
+
+
+def scam_check(cls: dict, m: dict, body: str) -> list[str]:
+    """Reasons this outreach looks like a scam; [] when it looks real.
+    Any hard flag or the classifier's verdict is enough; soft flags need two, or one with no role or req named."""
+    text = f"{m.get('subject') or ''}\n{body}"
+    hard = [why for rx, why in HARD_FLAGS if rx.search(text)]
+    soft = [why for rx, why in SOFT_FLAGS if rx.search(text)]
+    _, addr = sender(m)
+    if cls.get("company") and addr.split("@")[-1] in FREE_MAIL:
+        soft.append("writes from a free email address")
+    vague = not cls.get("req_id") and not (cls.get("role") or "").strip()
+    flags = list(dict.fromkeys(hard + (cls.get("scam_flags") or []) +
+                               (soft if (len(soft) >= 2 or (soft and vague) or hard or cls.get("suspect")) else [])))
+    return flags if (hard or cls.get("suspect") or len(soft) >= 2 or (soft and vague)) else []
+
+
 # ── act ─────────────────────────────────────────────────────────────────────
 
 SCREEN_FROM = {"built", "applied", "assumed-rejected"}
@@ -412,10 +454,19 @@ def run(live: bool, since_days: int | None = None, *, ol=None, rows=None, runner
             received = (m.get("receivedDateTime") or "")[:16].replace("T", " ")
             src = f"{name or addr} <{addr}>, {received} UTC, \"{m.get('subject') or ''}\""
             row, why = match_row(cls, m, it["body"], rows)
+            flags = scam_check(cls, m, it["body"]) if not row else []   # a tracked application is not a scam
             wants_talk = "conversation-request" in classes
             cold = "cold-inbound" in classes and not row      # "cold" about a tracked application is not cold
             alerted = False
-            if wants_talk or cold:
+            if flags and (wants_talk or cold or "cold-inbound" in classes):
+                aid = hashlib.sha1(m["id"].encode()).hexdigest()[:12]
+                if aid not in st["cleared"]:
+                    alerted = True
+                    st["alerts"][aid] = {"received": received, "topic": "scam|" + aid, "text":
+                                         f"Likely scam, no reply drafted: {cls.get('contact_name') or name or addr} "
+                                         f"claiming {cls.get('company') or '?'}. Flags: {'; '.join(flags)}. "
+                                         f"Don't reply or move to another app; report the sender. Email: {src}"}
+            elif wants_talk or cold:
                 aid = hashlib.sha1(m["id"].encode()).hexdigest()[:12]   # Graph ids share long prefixes/suffixes
                 topic = compact(cls.get("company")) + "|" + compact(cls.get("role"))
                 for old_id, old in list(st["alerts"].items()):    # one alert per company + role: keep the newest

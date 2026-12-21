@@ -127,6 +127,46 @@ def _sweep_with(monkeypatch, con, row, jobs):
     return stats, logged
 
 
+def test_interleave_round_robins_platforms_keeping_each_order():
+    from backend.ats import sweep as ats_sweep
+    rows = [("A", "workday"), ("B", "workday"), ("C", "workday"), ("D", "greenhouse"), ("E", "lever"),
+            ("F", "greenhouse")]
+    out = ats_sweep._interleave(rows, lambda r: r[1])
+    assert [r[0] for r in out] == ["A", "D", "E", "B", "F", "C"]
+    assert sorted(out) == sorted(rows)
+
+
+def test_sweep_caps_workday_boards_in_flight(tmp_path, monkeypatch):
+    """12/21: eight Workday tenants in parallel drew 429s on nearly every one; at most
+    PLATFORM_CONCURRENCY['workday'] may run at once, other platforms are not held back."""
+    import threading
+    import time
+    from backend.ats import adapters as A
+    from backend.ats import sweep as ats_sweep
+    lock = threading.Lock()
+    live = {"workday": 0, "greenhouse": 0}
+    peak = {"workday": 0, "greenhouse": 0}
+
+    def fake_list_jobs(row, max_pages=None, scope=None):
+        p = row["platform"]
+        with lock:
+            live[p] += 1
+            peak[p] = max(peak[p], live[p])
+        time.sleep(0.05)
+        with lock:
+            live[p] -= 1
+        return [_job(row["employer"] + "-1")]
+
+    monkeypatch.setattr(A, "list_jobs", fake_list_jobs)
+    con = store.connect(str(tmp_path / "t.duckdb"))
+    rows = ([{"employer": f"W{i}", "platform": "workday"} for i in range(10)]
+            + [{"employer": f"G{i}", "platform": "greenhouse"} for i in range(6)])
+    stats = ats_sweep.sweep(con, rows, workers=8, log=lambda *_: None)
+    assert stats["succeeded"] == 16 and stats["failed"] == 0
+    assert peak["workday"] <= ats_sweep.PLATFORM_CONCURRENCY["workday"]
+    assert peak["greenhouse"] > ats_sweep.PLATFORM_CONCURRENCY["workday"]
+
+
 def test_sweep_closes_an_employers_old_board_after_a_clean_pull(tmp_path, monkeypatch):
     con = store.connect(str(tmp_path / "t.duckdb"))
     store.record_board(con, "Spring Health", "greenhouse", [_job("G1")], datetime(2026, 9, 14))

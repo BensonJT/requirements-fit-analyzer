@@ -3,14 +3,18 @@ missing, then spend a bounded budget on per-posting detail calls.
 
 Concurrency model: boards are fetched in a thread pool (each board is its own host,
 so parallel boards don't violate the ~1 req/s/host politeness rule — pages within a
-board are still sequential with a small delay). ALL DuckDB writes happen on the main
+board are still sequential with a small delay). Exception: PLATFORM_CONCURRENCY caps how many boards of
+one platform run at once (Workday throttles per client IP across tenants). ALL DuckDB writes happen on the main
 thread as results arrive, because a DuckDB connection is not shared across threads.
 """
 import os
 import queue
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from itertools import zip_longest
 from datetime import datetime, timezone
 
 import duckdb
@@ -25,6 +29,35 @@ BRIDGE_DETAIL_BUDGET = 150
 
 def _now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# Boards of one platform in flight at once, in the board sweep and the detail stage (2026-12-21). Workday
+# throttles by client IP across every tenant (*.myworkdayjobs.com), so eight Workday employers in parallel
+# read as one heavy client: the 12/21 18:43 run, whose registry order put ten Workday boards in a row, lost
+# most of them to 429 after 8 tries each. A platform not listed here has no cap (each board is its own host).
+PLATFORM_CONCURRENCY = {"workday": 2}
+
+_NO_ITEM = object()
+
+
+def _platform_gates(limits=None):
+    """One semaphore per capped platform, made per stage so two stages never share a count."""
+    limits = PLATFORM_CONCURRENCY if limits is None else limits
+    return {platform: threading.BoundedSemaphore(n) for platform, n in limits.items() if n and n > 0}
+
+
+def _gate(gates, platform):
+    g = gates.get(platform)
+    return g if g is not None else nullcontext()
+
+
+def _interleave(items, platform_of):
+    """Round-robin by platform, each platform keeping its own order, so a capped platform's boards are
+    spread through the queue and the pool's workers are rarely all parked on one gate."""
+    groups = {}
+    for it in items:
+        groups.setdefault(platform_of(it), []).append(it)
+    return [it for batch in zip_longest(*groups.values(), fillvalue=_NO_ITEM) for it in batch if it is not _NO_ITEM]
 
 
 def sweep_bridge(con, rows, max_ring=1, workers=8, max_pages=None, log=print):
@@ -125,18 +158,21 @@ def sweep(con, rows, workers=8, max_pages=None, log=print):
               for r in con.execute("SELECT employer, platform, strategy, facet_parameter, value_ids "
                                    "FROM board_scope").fetchall()}
 
+    gates = _platform_gates()
+
     def pull(row):
-        t = time.monotonic()
-        try:
-            jobs = adapters.list_jobs(row, max_pages=max_pages,
-                                      scope=scopes.get((row["employer"], row["platform"])))
-            return row, jobs, None, time.monotonic() - t
-        except Exception as e:  # noqa: BLE001 — every failure is logged per board
-            return row, None, e, time.monotonic() - t
+        with _gate(gates, row["platform"]):  # elapsed starts once the board's slot is free
+            t = time.monotonic()
+            try:
+                jobs = adapters.list_jobs(row, max_pages=max_pages,
+                                          scope=scopes.get((row["employer"], row["platform"])))
+                return row, jobs, None, time.monotonic() - t
+            except Exception as e:  # noqa: BLE001 — every failure is logged per board
+                return row, None, e, time.monotonic() - t
 
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(pull, r) for r in rows]
+        futures = [pool.submit(pull, r) for r in _interleave(rows, lambda r: r["platform"])]
         for fut in as_completed(futures):
             row, jobs, err, elapsed = fut.result()
             done += 1
@@ -204,7 +240,13 @@ def fetch_details(con, registry_rows, budget=300, title_pattern=DETAIL_TITLE_PAT
     results_q = queue.Queue()
     CHUNK = 100  # commit every 100 JDs per board, so a crash hours in loses minutes, not hours
 
+    gates = _platform_gates()
+
     def work(key, postings):
+        with _gate(gates, key[1]):
+            _work(key, postings)
+
+    def _work(key, postings):
         row = by_employer.get(key)
         buf = []
         for p in postings:
@@ -227,7 +269,7 @@ def fetch_details(con, registry_rows, budget=300, title_pattern=DETAIL_TITLE_PAT
     fetched = closed = errors = 0
     per_board = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(work, k, v) for k, v in groups.items()]
+        futures = [pool.submit(work, k, groups[k]) for k in _interleave(groups, lambda k: k[1])]
         while True:
             try:
                 key, results = results_q.get(timeout=2)

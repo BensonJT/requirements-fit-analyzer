@@ -312,11 +312,23 @@ SOFT_FLAGS = (
 FREE_MAIL = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "aol.com", "proton.me", "icloud.com")
 
 
+# "We will never ask for a fee or contact you on WhatsApp" is a real employer's footer, not a flag.
+# Only a denied employer action counts: "no problem, add me on WhatsApp" and "don't reply here, use WhatsApp" still flag.
+NEGATED = re.compile(r"(?:\bnever\b|\bnot\b|n['\u2019]t\b)[^,;:]{0,25}?\b(?:ask|request|require|contact|use|charge|solicit|"
+                     r"accept|conduct|interview)\b", re.I)
+
+
+def hard_flags(m: dict, body: str) -> list[str]:
+    """The serious signs only (HARD_FLAGS), judged sentence by sentence so a sentence that denies one is skipped."""
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", f"{m.get('subject') or ''}\n{body}") if not NEGATED.search(s)]
+    return [why for rx, why in HARD_FLAGS if any(rx.search(s) for s in sentences)]
+
+
 def scam_check(cls: dict, m: dict, body: str) -> list[str]:
     """Reasons this outreach looks like a scam; [] when it looks real.
     Any hard flag or the classifier's verdict is enough; soft flags need two, or one with no role or req named."""
     text = f"{m.get('subject') or ''}\n{body}"
-    hard = [why for rx, why in HARD_FLAGS if rx.search(text)]
+    hard = hard_flags(m, body)
     soft = [why for rx, why in SOFT_FLAGS if rx.search(text)]
     _, addr = sender(m)
     if cls.get("company") and addr.split("@")[-1] in FREE_MAIL:
@@ -324,6 +336,8 @@ def scam_check(cls: dict, m: dict, body: str) -> list[str]:
     vague = not cls.get("req_id") and not (cls.get("role") or "").strip()
     flags = list(dict.fromkeys(hard + (cls.get("scam_flags") or []) +
                                (soft if (len(soft) >= 2 or (soft and vague) or hard or cls.get("suspect")) else [])))
+    if cls.get("suspect") and not flags:
+        flags = ["the classifier judged it suspicious but gave no reason"]
     return flags if (hard or cls.get("suspect") or len(soft) >= 2 or (soft and vague)) else []
 
 
@@ -454,7 +468,16 @@ def run(live: bool, since_days: int | None = None, *, ol=None, rows=None, runner
             received = (m.get("receivedDateTime") or "")[:16].replace("T", " ")
             src = f"{name or addr} <{addr}>, {received} UTC, \"{m.get('subject') or ''}\""
             row, why = match_row(cls, m, it["body"], rows)
-            flags = scam_check(cls, m, it["body"]) if not row else []   # a tracked application is not a scam
+            flags = scam_check(cls, m, it["body"]) if not row else []
+            # Matched to a tracked application: handled as usual, but a serious sign adds its own warning, because a
+            # scammer can name an employer the user really applied to (iCIMS incident, 2026-12-17).
+            warn = hard_flags(m, it["body"]) if row and set(classes) - {"not-job"} else []
+            if warn:
+                wid = hashlib.sha1((m["id"] + "|warn").encode()).hexdigest()[:12]
+                if wid not in st["cleared"]:
+                    st["alerts"][wid] = {"received": received, "topic": "warn|" + wid, "text":
+                                         f"Check the sender before replying: matched to #{row['app_id']} {row['company']}, "
+                                         f"but it {'; '.join(warn)}. Confirm through the employer's own site. Email: {src}"}
             wants_talk = "conversation-request" in classes
             cold = "cold-inbound" in classes and not row      # "cold" about a tracked application is not cold
             alerted = False

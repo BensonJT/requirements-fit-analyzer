@@ -232,3 +232,38 @@ def test_scam_alert_drafts_no_reply(env):
     report = (env / "Inbox_Watch.md").read_text()
     assert "Likely scam, no reply drafted: Arpan Maity claiming Berkshire Hathaway" in report
     assert not (env / "Replies").exists()
+
+
+def test_suspect_without_reasons_is_still_flagged():
+    m = msg(1, "jo@corp.com", "Hi")
+    assert iw.scam_check(ans(1, ["cold-inbound"], company="Acme", role="Analyst", req_id="1", suspect=True,
+                             scam_flags=[]), m, "hello") == ["the classifier judged it suspicious but gave no reason"]
+
+
+def test_hard_flags_skip_a_sentence_that_denies_them():
+    m = msg(1, "jobs@contoso.com", "Your application")
+    footer = "We will never ask for an application fee. Our recruiters don't use WhatsApp or Telegram."
+    assert iw.hard_flags(m, "Thanks for applying.\n" + footer) == []
+    assert iw.hard_flags(m, footer + " Please message me on Telegram.") == ["asks to move to an off-platform chat"]
+    for dodge in ("No problem, add me on WhatsApp.", "Don't reply here, use WhatsApp.",
+                  "If this is not a good time, contact me on WhatsApp."):
+        assert iw.hard_flags(m, dodge), dodge
+
+
+def test_tracked_application_with_hard_flag_warns_and_is_still_handled(env):
+    mails = [msg(1, "pat@contoso-careers.com", "Contoso interview"), msg(2, "hr@contoso.com", "Contoso offer"),
+             msg(3, "jobs@contoso.com", "Contoso interview")]
+    bodies = {mails[0]["id"]: "We liked your application. Add me on WhatsApp to set up the interview.",
+              mails[1]["id"]: "Please pay the onboarding fee today.",
+              mails[2]["id"]: "When can you talk? We never use WhatsApp."}
+    kw = dict(company="Contoso", role="Senior People Data Analyst", req_id="400101")
+    answers = [ans(1, ["screen", "conversation-request"], **kw), ans(2, ["screen"], **kw), ans(3, ["screen"], **kw)]
+    run = lambda: iw.run(False, ol=FakeGraph(mails, bodies), rows=ROWS, runner=fake_runner(answers, []), now=NOW,
+                         job_dir=env)
+    res = run()
+    assert res["error"] is None and res["alerts"] == 3      # one normal alert + two warnings; the denial adds none
+    report = (env / "Inbox_Watch.md").read_text()
+    assert report.count("Check the sender before replying: matched to #497 Contoso") == 2
+    assert "Wants a conversation" in report and "WOULD SET #497" in report   # the real handling is not hidden
+    assert len(list((env / "Replies").iterdir())) == 1
+    assert run()["alerts"] == 3                             # a second run repeats nothing

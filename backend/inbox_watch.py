@@ -304,6 +304,51 @@ def company_keys(company: str) -> list[str]:
     return sorted(keys, key=len, reverse=True)
 
 
+def company_names(company: str) -> list[list[str]]:
+    """The names inside a company string, each as its distinctive words:
+    'Navy Federal Credit Union (via Ampcus)' -> [['navy', 'federal'], ['ampcus']]."""
+    parts = re.split(r"[/(),;:|]|\b(?:via|client)\b", company or "", flags=re.I)
+    names = []
+    for p in parts:
+        words = ["lab" if w in ("labs", "laboratory", "laboratories") else w for w in norm(p.replace("&", "")).split()]
+        own = [w for w in words if w not in STOP]
+        names.append(own if len("".join(own)) >= 4 else words)      # 'T&R Bank' keeps its 'bank'
+    return [n for n in names if len("".join(n)) >= 3 and not set(n) <= {"contract", "remote", "client", "unnamed"}]
+
+
+def same_company(a: list[str], b: list[str]) -> bool:
+    """One name is the other, or its opening words: 'Fabrikam' = 'Fabrikam Health' and 'northwindfederal' =
+    'Northwind Federal', but 'American Workforce' is not 'American Real Estate'."""
+    x, y = "".join(a), "".join(b)
+    return x == y or any(len(short) >= 4 and short == "".join(long[:i])
+                         for short, long in ((x, b), (y, a)) for i in range(1, len(long)))
+
+
+def names_in(text: str, name: list[str]) -> bool:
+    """The full company name appears in the text as whole words (spacing and punctuation may differ)."""
+    every, full = norm(text.replace("&", "")).split(), "".join(name)
+    return len(full) >= 4 and any("".join(words[i:j]) == full      # with and without the 'of' in 'Town of X'
+                                  for words in (every, [w for w in every if w not in STOP])
+                                  for i in range(len(words)) for j in range(i + 1, min(len(words), i + len(full)) + 1))
+
+
+NOT_NAMES = STOP | {"mail", "email", "careers", "career", "jobs", "job", "talent", "hire", "hiring", "recruiting", "people",
+                    "notification", "notifications", "noreply", "donotreply", "reply", "not", "autoreply", "workday"}
+
+
+def sender_names(m: dict) -> list[list[str]]:
+    """Company names in the sender's address: the domain, or for an ATS the part before the @."""
+    local, _, dom = sender(m)[1].partition("@")
+    if any(dom == d or dom.endswith("." + d) for d in ATS_DOMAINS):
+        if dom.endswith("linkedin.com"):
+            return []
+        return [[w] for w in re.split(r"[^a-z0-9]+", local) if len(w) >= 3 and w not in NOT_NAMES]
+    if dom in FREE_MAIL:
+        return []
+    labels = dom.split(".")
+    return [[w] for w in labels[:-1] if len(w) >= 3 and w not in NOT_NAMES] + [labels[-2:]]     # 'faith.online'
+
+
 def is_candidate(m: dict, companies: list[str], me: str) -> bool:
     name, addr = sender(m)
     if not addr or addr == me:
@@ -317,6 +362,30 @@ def is_candidate(m: dict, companies: list[str], me: str) -> bool:
     return bool(KEYWORDS.search((m.get("subject") or "") + " " + (m.get("bodyPreview") or "")))
 
 
+def role_words(role: str) -> set[str]:
+    return set(norm(role).split()) - {"senior", "sr", "ii", "i", "iii", "the", "and", "of", "role"}
+
+
+def role_conflicts(cls: dict, row: dict) -> bool:
+    """The email names a role that shares no word with this row's: another job at the same company."""
+    role = role_words(cls.get("role"))
+    return bool(role) and not role & role_words(row["role"])
+
+
+def company_rows(cls: dict, m: dict, rows: list[dict]) -> list[dict]:
+    """Rows for the company this email is from. Whole names only, never letters joined across words ("Timothy Lang,
+    inmail" once matched Angi). The company the classifier read comes first, then the sender's address; the
+    subject and display name only when it read none, and a person's name is not a company."""
+    def rows_for(names: list[list[str]]) -> list[dict]:
+        return [r for r in rows if any(same_company(n, own) for n in names for own in company_names(r["company"]))]
+    hits = rows_for(company_names(cls.get("company"))) or rows_for(sender_names(m))
+    if hits or (cls.get("company") or "").strip():
+        return hits
+    name = sender(m)[0]
+    texts = [m.get("subject") or ""] + ([name] if norm(name) != norm(cls.get("contact_name")) else [])
+    return [r for r in rows if any(names_in(t, own) for t in texts for own in company_names(r["company"]))]
+
+
 def match_row(cls: dict, m: dict, body: str, rows: list[dict]) -> tuple[dict | None, str]:
     """One tracker row for this email, or (None, why). Req id first, then company (+ role when needed).
     When several rows tie, a single OPEN one wins (a repost or an old closed row shares the req or company)."""
@@ -324,7 +393,7 @@ def match_row(cls: dict, m: dict, body: str, rows: list[dict]) -> tuple[dict | N
     if row is None and why.startswith("several:"):
         tied = why.split(":", 1)[1]
         live = [r for r in rows if str(r["app_id"]) in tied.split(",") and r["status"] in ACTIVE]
-        if len(live) == 1:
+        if len(live) == 1 and not role_conflicts(cls, live[0]):
             return live[0], "only open row of the tied ones"
         return None, f"{len(tied.split(','))} rows for this company; role did not single one out"
     return row, why
@@ -341,29 +410,22 @@ def _match(cls: dict, m: dict, body: str, rows: list[dict]) -> tuple[dict | None
             return None, "several:" + ",".join(str(r["app_id"]) for r in hits)
     def stem(req):   # '22440-1A' -> '22440': the posting number without a suffix
         return norm(req).split(" ")[0] if req else ""
-    in_text = [r for r in rows if len(stem(r.get("req"))) >= 5 and f" {stem(r['req'])} " in f" {text} "]
+    # A digit is required: 'cloud-finops-it-cost-analyst' would match every email that says "cloud".
+    in_text = [r for r in rows if len(stem(r.get("req"))) >= 5 and re.search(r"\d", stem(r["req"])) and f" {stem(r['req'])} " in f" {text} "]
     if len({stem(r["req"]) for r in in_text}) == 1:
         if len(in_text) == 1:
             return in_text[0], "req id in text"
         return None, "several:" + ",".join(str(r["app_id"]) for r in in_text)
-    name, addr = sender(m)
-    # The classifier's company and the sender may match on any key; the subject only on a full company name,
-    # because a first-word key can be an ordinary role word ('forward' in "Forward Deployed Engineer" once
-    # matched a company named for that word).
-    who = compact(" ".join([cls.get("company") or "", name, addr]))
-    subj = compact(m.get("subject") or "")
-    def names_it(r: dict) -> bool:
-        keys = company_keys(r["company"])
-        return any(k in who for k in keys) or any(k == compact(s) and k in subj
-                                                  for s in r["company"].split("/") for k in keys)
-    by_co = [r for r in rows if names_it(r)]
+    by_co = company_rows(cls, m, rows)
     if not by_co:
         return None, "no tracker row for this company"
     if len(by_co) == 1:
+        if role_conflicts(cls, by_co[0]):
+            return None, f"#{by_co[0]['app_id']} is this company, but for a different role"
         return by_co[0], "company"
-    role = set(norm(cls.get("role")).split()) - {"senior", "sr", "ii", "i", "iii", "the", "and", "of"}
+    role = role_words(cls.get("role"))
     if role:
-        scored = sorted(((len(role & set(norm(r["role"]).split())), r) for r in by_co), key=lambda x: -x[0])
+        scored = sorted(((len(role & role_words(r["role"])), r) for r in by_co), key=lambda x: -x[0])
         if scored[0][0] >= 2 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
             return scored[0][1], "company + role"
     return None, "several:" + ",".join(str(r["app_id"]) for r in by_co)

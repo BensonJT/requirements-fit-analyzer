@@ -443,3 +443,51 @@ def test_old_alert_without_ids_and_check_writes_nothing(env, capsys):
     assert "1 would close, 0 stay open" in capsys.readouterr().out
     assert before == (path.read_text(), (env / "Inbox_Watch.md").read_text())
     assert go(env, [m, sent(2, "13:30:00")])[0]["alerts"] == 0
+
+
+# ── the right tracker row (wrong matches seen in the trial, 10/24-12/22) ─────
+
+def row(i, company, role="Analyst", req="", status="applied"):
+    return {"app_id": i, "company": company, "role": role, "req": req, "status": status}
+
+
+@pytest.mark.parametrize("company,frm,name,subject,wrong", [
+    ("Labur", "inmail-hit-reply@linkedin.com", "Timothy Lang", "Business Process Consultant", row(1, "Angi")),
+    ("Berkshire Hathaway", "hit-reply@linkedin.com", "A M", "Exceptional Management Talent", row(2, "Alma")),
+    ("AREP (American Real Estate Partners)", "x@linkedin.com", "H P", "Hi", row(3, "American Workforce Solutions")),
+    ("Tailspin", "s@tailspin.com", "S T", "Senior Engineer- AI", row(4, "Engine")),
+    ("Contoso", "pat@contoso.com", "Pat", "Cloud role", row(5, "Fabrikam", req="cloud-finops-it-cost-analyst")),
+    ("UKG", "careers@talent.ukg.com", "careers", "Your application", row(6, "Talent Shift (Contract)")),
+    ("", "x@linkedin.com", "J S", "Workflow Automation, Contract", row(8, "Talent Shift (Contract)")),
+    ("", "kelly@gmail.com", "Kelly Young", "Hello", row(7, "Young")),
+])
+def test_other_company_is_not_matched(company, frm, name, subject, wrong):
+    m = msg(1, frm, subject)
+    m["from"]["emailAddress"]["name"] = name
+    cls = ans(1, ["cold-inbound"], company=company, contact_name=name if company == "" else "")
+    assert iw.match_row(cls, m, "Work in the cloud with an engineer.", [wrong])[0] is None
+
+
+@pytest.mark.parametrize("company,frm,own", [
+    ("", "pat@faith.online", "FaithOnline"), ("Ampcus Inc.", "e@ampcus.com", "Navy Federal Credit Union (via Ampcus)"),
+    ("Navy Federal Credit Union via Ampcus", "e@x.com", "Navy Federal Credit Union (via Ampcus)"),
+    ("", "noreply@hr.navyfederal.org", "Navy Federal Credit Union"), ("", "capitalone@myworkday.com", "Capital One"),
+    ("Frederick National Laboratory", "k@mail.nih.gov", "Frederick National Lab (Leidos Biomedical)"),
+    ("Bausch & Lomb", "no@successfactors.com", "Bausch + Lomb"), ("", "contoso+autoreply@talent.icims.com", "Contoso"),
+])
+def test_same_company_written_differently_is_matched(company, frm, own):
+    assert iw.match_row(ans(1, ["screen"], company=company), msg(1, frm, "Hello"), "", [row(1, own)])[0]
+
+
+def test_a_different_role_at_the_same_company_is_not_that_row():
+    m = msg(1, "contoso@myworkday.com", "Update")
+    cls = ans(1, ["rejected"], company="Contoso", role="Program Manager IV")
+    assert iw.match_row(cls, m, "", [row(1, "Contoso", "Data Analyst")])[0] is None
+    two = [row(1, "Contoso", "Data Analyst"), row(2, "Contoso", "Data Engineer", status="rejected")]
+    assert iw.match_row(cls, m, "", two)[0] is None                # not "the only open row" either
+    assert iw.match_row(dict(cls, role="Data Analyst II"), m, "", two)[0]["app_id"] == 1
+
+
+def test_company_named_only_in_the_subject():
+    m = msg(1, "noreply@governmentjobs.com", "Application received by Town of Leesburg (VA)")
+    assert iw.match_row(ans(1, ["received"]), m, "", [row(1, "Town of Leesburg")])[0]

@@ -1,7 +1,11 @@
 """Inbox Watch: read new job email from Outlook every hour, keep the tracker current, and alert the user.
 
     python -m backend.inbox_watch run [--live] [--since-days N]   one scan (cron runs this hourly)
+    python -m backend.inbox_watch check                          what the mailbox check would close (writes nothing)
     python -m backend.inbox_watch clear <alert-id>               clear an alert ("it's handled")
+
+An alert closes when the user replied to the email, deleted it or moved it to another folder (check_mailbox),
+or cleared it by hand. Reading it closes nothing. A new message in a closed thread opens a new alert.
 
 Plan: vault System/Scratch/Inbox_Watch_Plan_20261023.md. The split is the deterministic-first one:
 - The script pulls mail (Microsoft Graph, read-only, the outlook-mcp sign-in), filters it, matches it to a
@@ -28,7 +32,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE_DIR = Path(os.environ.get("INBOX_WATCH_STATE", Path.home() / ".local/state/inbox_watch"))
-OUTLOOK_MCP = Path(os.environ.get("OUTLOOK_MCP_DIR", Path.home() / "code/outlook-mcp"))
 FIRST_RUN_DAYS = 3
 BODY_CAP = 6000
 MODEL = os.environ.get("INBOX_WATCH_MODEL", "claude-sonnet-5-5")
@@ -94,6 +97,9 @@ equipment purchase, check, gift card or crypto; investment, trading or "mentorsh
 writing from a free email address while claiming a large company. A real recruiter usually names the role
 and the client. Otherwise suspect is false and scam_flags is [].
 
+An email marked "Tracked thread" continues a conversation the seeker is already having about work. When it
+needs an answer or offers a time, class it conversation-request even if it is one short line.
+
 EMAILS:
 """
 
@@ -109,14 +115,16 @@ def load_state(path: Path) -> dict:
     st.setdefault("seen", [])
     st.setdefault("alerts", {})       # id -> alert dict (open)
     st.setdefault("cleared", [])      # alert ids the user cleared
+    st.setdefault("closed", {})       # thread (conversation) id -> when and why its alert closed
     st.setdefault("actions", [])      # most recent first, capped
     st.setdefault("logged", [])
     return st
 
 
 def save_state(path: Path, st: dict) -> None:
-    st["seen"] = st["seen"][-5000:]
+    st["seen"] = st["seen"][-10000:]
     st["cleared"] = st["cleared"][-2000:]
+    st["closed"] = dict(list(st["closed"].items())[-2000:])
     st["actions"] = st["actions"][:200]
     st["logged"] = st["logged"][:200]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,7 +136,9 @@ def save_state(path: Path, st: dict) -> None:
 # ── Outlook (read-only, the outlook-mcp sign-in) ─────────────────────────────
 
 def _outlook():
-    sys.path.insert(0, str(OUTLOOK_MCP))
+    # Read here, after load_env. Not OUTLOOK_MCP_DIR: outlook_mcp.py takes that as its sign-in folder, and sharing
+    # the name broke every run from 12/20 to 12/22.
+    sys.path.insert(0, os.environ.get("OUTLOOK_MCP_REPO", str(Path.home() / "code/outlook-mcp")))
     import outlook_mcp  # noqa: E402
     return outlook_mcp
 
@@ -144,7 +154,8 @@ def fetch_mail(since: datetime, ol=None) -> list[dict]:
             pass
     params = {"$filter": "receivedDateTime ge " + since.strftime("%Y-%m-%dT%H:%M:%SZ"),
               "$orderby": "receivedDateTime asc", "$top": "50",
-              "$select": "id,receivedDateTime,from,subject,bodyPreview,parentFolderId,webLink"}
+              "$select": "id,receivedDateTime,from,subject,bodyPreview,parentFolderId,webLink,"
+                         "conversationId,internetMessageId"}
     out, data = [], ol._graph_get("/me/messages", params)
     while True:
         out += [m for m in data.get("value", []) if m.get("parentFolderId") not in skip]
@@ -165,6 +176,101 @@ def fetch_body(mid: str, ol=None) -> str:
 def sender(m: dict) -> tuple[str, str]:
     ea = (m.get("from") or {}).get("emailAddress") or {}
     return (ea.get("name") or "").strip(), (ea.get("address") or "").strip().lower()
+
+
+# ── close alerts from the mailbox (read-only) ─────────────────────────────────
+
+def alert_id(mid: str, warn: bool = False) -> str:
+    return hashlib.sha1((mid + ("|warn" if warn else "")).encode()).hexdigest()[:12]   # Graph ids share long prefixes
+
+
+def thread_fields(m: dict) -> dict:
+    """What check_mailbox needs to find this email again: its Graph id changes whenever it is moved."""
+    return {"conv": m.get("conversationId") or "", "imid": m.get("internetMessageId") or "",
+            "from": sender(m)[1], "at": m.get("receivedDateTime") or ""}
+
+
+def _messages(ol, flt: str) -> list[dict]:
+    data = ol._graph_get("/me/messages", {"$filter": flt, "$top": "100", "$select":
+                         "id,receivedDateTime,sentDateTime,from,toRecipients,ccRecipients,replyTo,subject,"
+                         "parentFolderId,isDraft,conversationId,internetMessageId"})
+    out = list(data.get("value", []))
+    while data.get("@odata.nextLink"):
+        data = ol._graph_get(data["@odata.nextLink"])
+        out += data.get("value", [])
+    return out
+
+
+def _quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _addresses(people: list | None) -> set[str]:
+    return {((p.get("emailAddress") or {}).get("address") or "").lower() for p in people or []} - {""}
+
+
+def _find(ol, a: dict) -> list[dict]:
+    """Every copy of the alert's email. Alerts opened before 2026-12-23 stored no ids: use sender + minute."""
+    if a.get("imid"):
+        return _messages(ol, "internetMessageId eq " + _quote(a["imid"]))
+    src = re.search(r"Email: .*?<([^<>]+@[^<>]+)>, \d{4}-", a["text"])
+    if not src:
+        raise RuntimeError("cannot tell which email an old alert came from")
+    start = datetime.strptime(a["received"], "%Y-%m-%d %H:%M")
+    hits = [m for m in _messages(ol, f"receivedDateTime ge {start:%Y-%m-%dT%H:%M:%SZ} and receivedDateTime lt "
+                                     f"{start + timedelta(minutes=1):%Y-%m-%dT%H:%M:%SZ}")
+            if sender(m)[1] == src.group(1).lower()]
+    subj = re.search(r' UTC, "(.*?)"(?:\. Reply shell|\.?$)', a["text"])
+    same = [m for m in hits if subj and (m.get("subject") or "") == subj.group(1)]
+    return same or hits
+
+
+def check_mailbox(alerts: dict, ol=None) -> dict[str, str]:
+    """{alert id: why} for each open alert the user has dealt with. Raises on ANY failed call, so a broken
+    mailbox check closes nothing. Fills in thread ids on alerts that lack them."""
+    if not alerts:
+        return {}
+    ol = ol or _outlook()
+    me = os.environ.get("INBOX_WATCH_ME", "").lower()
+    if me:       # signed in to another mailbox, every email would look deleted
+        who = ol._graph_get("/me", {"$select": "mail,userPrincipalName"})
+        if me not in {(who.get("mail") or "").lower(), (who.get("userPrincipalName") or "").lower()}:
+            raise RuntimeError("Outlook is signed in to a different account")
+    folder = {wk: ol._graph_get(f"/me/mailFolders/{wk}", {"$select": "id"})["id"]
+              for wk in ("inbox", "sentitems", "drafts", "deleteditems")}
+    done = {}
+    for aid, a in alerts.items():
+        copies = [m for m in _find(ol, a) if m.get("parentFolderId") not in (folder["sentitems"], folder["drafts"])]
+        if copies and not a.get("conv"):
+            a.update(thread_fields(copies[0]))
+        if a.get("conv"):
+            them = {a["from"]}.union(*(_addresses(m.get("replyTo")) for m in copies)) - {me}
+            sent = [m for m in _messages(ol, "conversationId eq " + _quote(a["conv"]))
+                    if (m.get("parentFolderId") == folder["sentitems"] or (me and sender(m)[1] == me))   # sent mail gets filed
+                    and not m.get("isDraft") and m.get("parentFolderId") != folder["drafts"]
+                    and (m.get("sentDateTime") or m["receivedDateTime"]) > a["at"]
+                    and them & (_addresses(m.get("toRecipients")) | _addresses(m.get("ccRecipients")))]
+            if sent:      # a forward to someone else is not a reply
+                done[aid] = "you replied " + min(m.get("sentDateTime") or m["receivedDateTime"]
+                                                 for m in sent)[:16].replace("T", " ") + " UTC"
+                continue
+        live = [m for m in copies if m.get("parentFolderId") != folder["deleteditems"]]
+        if not live:
+            done[aid] = "you deleted the email"
+        elif all(m.get("parentFolderId") != folder["inbox"] and aid not in (alert_id(m["id"]), alert_id(m["id"], True))
+                 for m in live):       # a new id means it moved after the alert opened
+            done[aid] = "you filed the email in another folder"
+    return done
+
+
+def close_alert(st: dict, aid: str, why: str, now: datetime) -> None:
+    a = st["alerts"].pop(aid)
+    st["cleared"].append(aid)
+    if a.get("conv"):
+        st["closed"].pop(a["conv"], None)       # re-insert, so the cap drops the oldest
+        st["closed"][a["conv"]] = {"at": now.isoformat(), "why": why}
+    st["actions"].insert(0, f"{now.astimezone().strftime('%m/%d %H:%M')} CLOSED alert ({why}): "
+                            f"{a['text'].split('. ')[0][:160]}")
 
 
 # ── filter and match (deterministic) ────────────────────────────────────────
@@ -278,7 +384,8 @@ def classify(items: list[dict], runner=subprocess.run) -> list[dict]:
     parts = []
     for i, it in enumerate(items, 1):
         name, addr = sender(it["msg"])
-        parts.append(f"<<<EMAIL {i}\nFrom: {name} <{addr}>\nReceived: {it['msg'].get('receivedDateTime')}\n"
+        tracked = "Tracked thread\n" if it.get("tracked") else ""
+        parts.append(f"<<<EMAIL {i}\n{tracked}From: {name} <{addr}>\nReceived: {it['msg'].get('receivedDateTime')}\n"
                      f"Subject: {it['msg'].get('subject') or ''}\n\n{it['body']}\nEND EMAIL {i}>>>")
     env = dict(os.environ, CLAUDE_CONFIG_DIR=str(Path.home() / ".claude"))   # Pro account, as cc-pro; never Max
     cmd = ["claude", "-p", "--model", MODEL, "--tools", "", "--strict-mcp-config", "--mcp-config",
@@ -401,7 +508,10 @@ def cleared_in_report(report: Path, st: dict) -> list[str]:
     """Open alerts whose line the user deleted from the report since the last write."""
     if not report.exists() or not st["alerts"]:
         return []
-    present = set(ALERT_RE.findall(report.read_text(encoding="utf-8")))
+    text = report.read_text(encoding="utf-8")
+    if "## NEEDS YOU" not in text:       # a damaged report is not a cleared one
+        return []
+    present = set(ALERT_RE.findall(text))
     return [a for a in st["alerts"] if a not in present]
 
 
@@ -443,22 +553,26 @@ def run(live: bool, since_days: int | None = None, *, ol=None, rows=None, runner
     state_path = STATE_DIR / "state.json"
     st = load_state(state_path)
     for aid in cleared_in_report(report, st):
-        st["alerts"].pop(aid, None)
-        st["cleared"].append(aid)
+        close_alert(st, aid, "cleared by hand", now)
+    on_report = set(st["alerts"])
     if since_days is not None:
         since = now - timedelta(days=since_days)
     elif st["last_success"]:
         since = datetime.fromisoformat(st["last_success"]) - timedelta(minutes=10)
     else:
         since = now - timedelta(days=FIRST_RUN_DAYS)
-    error = None
+    errors = []
     try:
         rows = rows if rows is not None else tracker_rows()
         me = os.environ.get("INBOX_WATCH_ME", "").lower()   # the user's own address (.env)
         companies = sorted({k for r in rows for k in company_keys(r["company"])}, key=len, reverse=True)
-        mail = [m for m in fetch_mail(since, ol) if m["id"] not in set(st["seen"])]
-        cands = [m for m in mail if is_candidate(m, companies, me)]
-        items = [{"msg": m, "body": fetch_body(m["id"], ol)} for m in cands]
+        seen = set(st["seen"])       # both ids: filing an email changes the Graph id, never the internet one
+        mail = [m for m in fetch_mail(since, ol) if not seen & {m["id"], m.get("internetMessageId")}]
+        # A new message in a thread that has or had an alert skips the keyword filter ("Tuesday works?").
+        threads = (set(st["closed"]) | {a.get("conv") for a in st["alerts"].values()}) - {None, ""}
+        tracked = {m["id"] for m in mail if m.get("conversationId") in threads and sender(m)[1] not in ("", me)}
+        cands = [m for m in mail if m["id"] in tracked or is_candidate(m, companies, me)]
+        items = [{"msg": m, "body": fetch_body(m["id"], ol), "tracked": m["id"] in tracked} for m in cands]
         results = {c["n"]: c for c in classify(items, runner)}
         stamp = now.astimezone().strftime("%m/%d %H:%M")
         for i, it in enumerate(items, 1):
@@ -473,25 +587,32 @@ def run(live: bool, since_days: int | None = None, *, ol=None, rows=None, runner
             # scammer can name an employer the user really applied to (iCIMS incident, 2026-12-17).
             warn = hard_flags(m, it["body"]) if row and set(classes) - {"not-job"} else []
             if warn:
-                wid = hashlib.sha1((m["id"] + "|warn").encode()).hexdigest()[:12]
+                wid = alert_id(m["id"], warn=True)
                 if wid not in st["cleared"]:
-                    st["alerts"][wid] = {"received": received, "topic": "warn|" + wid, "text":
+                    st["alerts"][wid] = {**thread_fields(m), "received": received, "topic": "warn|" + wid, "text":
                                          f"Check the sender before replying: matched to #{row['app_id']} {row['company']}, "
                                          f"but it {'; '.join(warn)}. Confirm through the employer's own site. Email: {src}"}
             wants_talk = "conversation-request" in classes
             cold = "cold-inbound" in classes and not row      # "cold" about a tracked application is not cold
+            again = it["tracked"] and "rejected" not in classes and bool(set(classes) - {"not-job", "received"})
             alerted = False
-            if flags and (wants_talk or cold or "cold-inbound" in classes):
-                aid = hashlib.sha1(m["id"].encode()).hexdigest()[:12]
+            aid = alert_id(m["id"])
+            if (wants_talk or cold or again) and m.get("conversationId"):     # one alert per thread: the newest
+                for old_id, old in list(st["alerts"].items()):
+                    if old.get("conv") == m["conversationId"] and old["received"] <= received \
+                            and old_id != aid and not old.get("topic", "").startswith("warn|"):
+                        st["alerts"].pop(old_id)
+            if flags and (wants_talk or cold or again or "cold-inbound" in classes):
                 if aid not in st["cleared"]:
                     alerted = True
-                    st["alerts"][aid] = {"received": received, "topic": "scam|" + aid, "text":
+                    st["alerts"][aid] = {**thread_fields(m), "received": received, "topic": "scam|" + aid, "text":
                                          f"Likely scam, no reply drafted: {cls.get('contact_name') or name or addr} "
                                          f"claiming {cls.get('company') or '?'}. Flags: {'; '.join(flags)}. "
                                          f"Don't reply or move to another app; report the sender. Email: {src}"}
-            elif wants_talk or cold:
-                aid = hashlib.sha1(m["id"].encode()).hexdigest()[:12]   # Graph ids share long prefixes/suffixes
+            elif wants_talk or cold or again:
                 topic = compact(cls.get("company")) + "|" + compact(cls.get("role"))
+                if topic == "|":      # neither named: not a topic two emails can share
+                    topic += aid
                 for old_id, old in list(st["alerts"].items()):    # one alert per company + role: keep the newest
                     if old.get("topic") == topic and old["received"] <= received:
                         st["alerts"].pop(old_id)
@@ -502,7 +623,7 @@ def run(live: bool, since_days: int | None = None, *, ol=None, rows=None, runner
                     (replies / fname).write_text(reply_shell(cls, m, received), encoding="utf-8")
                     kind = "Cold contact" if "cold-inbound" in classes else "Wants a conversation"
                     tied = f" (tracker #{row['app_id']})" if row else ""
-                    st["alerts"][aid] = {"received": received, "topic": topic, "text":
+                    st["alerts"][aid] = {**thread_fields(m), "received": received, "topic": topic, "text":
                                          f"{kind}: {cls.get('contact_name') or name or addr} at "
                                          f"{cls.get('company') or '?'}, {cls.get('role') or 'role not named'}{tied}. "
                                          f"{cls.get('reason', '')} Email: {src}. Reply shell: `Replies/{fname}`"}
@@ -518,13 +639,35 @@ def run(live: bool, since_days: int | None = None, *, ol=None, rows=None, runner
             elif set(classes) - {"not-job"} and not alerted:
                 reason = why if not row else f"#{row['app_id']} already {row['status']}; no status change"
                 st["logged"].insert(0, f"{stamp} {', '.join(classes)}: {src}. {reason}. {cls.get('reason', '')}")
-        st["seen"] += [m["id"] for m in mail]
+        st["seen"] += [i for m in mail for i in (m["id"], m.get("internetMessageId")) if i]
         st["last_success"] = now.isoformat()
     except Exception as e:  # report the failure in the report and the band; the next run retries the window
-        error = f"{type(e).__name__}: {e}"[:300]
+        errors.append(f"{type(e).__name__}: {e}"[:300])
+    # Last, so it sees the newest message of each thread; on its own, so a failed scan does not block it.
+    try:
+        for aid, why in check_mailbox(st["alerts"], ol).items():
+            close_alert(st, aid, why, now)
+    except Exception as e:  # nothing closes on a failed check
+        errors.append(f"mailbox check, no alerts closed: {type(e).__name__}: {e}"[:300])
+    # A line deleted (or `clear` used) while this run was working must not come back.
+    for aid in cleared_in_report(report, st):
+        if aid in on_report:
+            close_alert(st, aid, "cleared by hand", now)
+    error = "; ".join(dict.fromkeys(errors)) or None
     report.write_text(render(st, live, now, error), encoding="utf-8")
     save_state(state_path, st)
     return {"error": error, "alerts": len(st["alerts"])}
+
+
+def check(ol=None) -> int:
+    """Dry run of the closing rules: print what would close and what stays, write nothing."""
+    st = load_state(STATE_DIR / "state.json")
+    done = check_mailbox(st["alerts"], ol)
+    for aid, a in sorted(st["alerts"].items(), key=lambda kv: (kv[0] not in done, kv[1]["received"])):
+        print(f"{'CLOSE' if aid in done else 'STAYS'} {aid} {a['received']} {a['text'].split('. ')[0][:90]}"
+              f"{' <- ' + done[aid] if aid in done else ''}")
+    print(f"{len(done)} would close, {len(st['alerts']) - len(done)} stay open")
+    return 0
 
 
 def clear(aid: str, job_dir: Path | None = None) -> bool:
@@ -533,8 +676,7 @@ def clear(aid: str, job_dir: Path | None = None) -> bool:
     st = load_state(state_path)
     if aid not in st["alerts"]:
         return False
-    st["alerts"].pop(aid)
-    st["cleared"].append(aid)
+    close_alert(st, aid, "cleared by hand", datetime.now(timezone.utc))
     report = job_dir / "Inbox_Watch.md"
     if report.exists():
         text = report.read_text(encoding="utf-8")
@@ -562,10 +704,13 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("--live", action="store_true", help="write the tracker (default: trial)")
     r.add_argument("--since-days", type=int)
+    sub.add_parser("check", help="dry run of the closing rules")
     c = sub.add_parser("clear")
     c.add_argument("alert_id")
     a = ap.parse_args(argv)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if a.cmd == "check":
+        return check()
     if a.cmd == "clear":
         print("cleared" if clear(a.alert_id) else "no open alert with that id")
         return 0

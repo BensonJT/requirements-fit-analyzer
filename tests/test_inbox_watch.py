@@ -1,5 +1,6 @@
 """Inbox Watch: Graph and Claude faked; no network, no tracker writes."""
 import json
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -27,12 +28,24 @@ class FakeGraph:
     def __init__(self, mails, bodies):
         self.mails, self.bodies, self.calls = mails, bodies, []
 
+    @staticmethod
+    def _match(m, flt):
+        for field in ("conversationId", "internetMessageId"):
+            if flt.startswith(field + " eq "):
+                return m.get(field) == flt.split(" eq ", 1)[1][1:-1].replace("''", "'")
+        if " lt " in flt:
+            lo, hi = re.findall(r"\d{4}-\S+Z", flt)
+            return lo <= m["receivedDateTime"] < hi
+        return m["parentFolderId"] not in ("sentitems", "drafts", "deleteditems")
+
     def _graph_get(self, path, params=None, headers=None):
         self.calls.append(path)
         if path.startswith("/me/mailFolders/"):
             return {"id": path.rsplit("/", 1)[1]}
+        if path == "/me":
+            return {"mail": "Me@x.com"}
         if path == "/me/messages":
-            return {"value": self.mails}
+            return {"value": [m for m in self.mails if self._match(m, (params or {}).get("$filter", ""))]}
         return {"body": {"content": self.bodies[path.rsplit("/", 1)[1]]}}
 
 
@@ -56,6 +69,7 @@ def ans(n, classes, **kw):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(iw, "STATE_DIR", tmp_path / "state")
+    monkeypatch.delenv("INBOX_WATCH_ME", raising=False)      # other test files load the real .env
     (tmp_path / "state").mkdir()
     job = tmp_path / "Job_Search"
     job.mkdir()
@@ -267,3 +281,165 @@ def test_tracked_application_with_hard_flag_warns_and_is_still_handled(env):
     assert "Wants a conversation" in report and "WOULD SET #497" in report   # the real handling is not hidden
     assert len(list((env / "Replies").iterdir())) == 1
     assert run()["alerts"] == 3                             # a second run repeats nothing
+
+
+# ── closing alerts from the mailbox ──────────────────────────────────────────
+
+def mail(i, frm="pat@acme.com", at="13:00:00", folder="inbox", conv="C1", to="me@x.com", subject="Data Lead role"):
+    m = msg(i, frm, subject, "are you free for a call?")
+    at = f"2026-10-24T{at}Z"
+    m.update(receivedDateTime=at, sentDateTime=at, parentFolderId=folder, conversationId=conv,
+             internetMessageId=f"<{i}@x>", toRecipients=[{"emailAddress": {"address": to}}])
+    return m
+
+
+def sent(i, at, to="pat@acme.com", conv="C1"):
+    return mail(i, "me@x.com", at, "sentitems", conv, to)
+
+
+TALK = [ans(1, ["cold-inbound", "conversation-request"], company="Acme", role="Data Lead")]
+
+
+def go(env, box, answers=()):
+    calls = []
+    g = box if isinstance(box, FakeGraph) else FakeGraph(box, {m["id"]: "body" for m in box})
+    res = iw.run(False, ol=g, rows=ROWS, runner=fake_runner(list(answers), calls), now=NOW, job_dir=env)
+    return res, iw.load_state(iw.STATE_DIR / "state.json"), calls
+
+
+def test_reply_closes_even_when_sent_before_the_alert_opened(env):
+    res, st, _ = go(env, [mail(1), sent(2, "13:02:00")], TALK)      # both arrive before the first hourly run
+    assert res == {"error": None, "alerts": 0} and "you replied" in st["closed"]["C1"]["why"]
+    assert "CLOSED alert (you replied 2026-10-24 13:02 UTC)" in (env / "Inbox_Watch.md").read_text()
+
+
+def test_reply_filed_out_of_sent_items_still_closes(env, monkeypatch):
+    monkeypatch.setenv("INBOX_WATCH_ME", "me@x.com")
+    m = mail(1)
+    go(env, [m], TALK)
+    res, st, _ = go(env, [m, dict(sent(2, "13:30:00"), parentFolderId="jobs")])
+    assert res["alerts"] == 0 and "you replied" in st["closed"]["C1"]["why"]
+
+
+def test_only_a_reply_to_them_after_their_email_counts(env):
+    box = [mail(1), sent(2, "12:00:00"), sent(3, "14:00:00", to="friend@y.com"), sent(4, "14:00:00", conv="C2")]
+    box.append(dict(sent(5, "14:00:00"), parentFolderId="drafts", isDraft=True))
+    assert go(env, box, TALK)[0]["alerts"] == 1      # earlier, forwarded, another thread, still a draft
+
+
+def test_reading_does_not_close(env):
+    m = mail(1)
+    go(env, [m], TALK)
+    m["isRead"] = True
+    assert go(env, [m])[0]["alerts"] == 1
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"id": "NEW", "parentFolderId": "jobs"}, "filed"), ({"id": "NEW", "parentFolderId": "archive"}, "filed"),
+    ({"id": "NEW", "parentFolderId": "deleteditems"}, "deleted"), (None, "deleted")])
+def test_filing_or_deleting_closes_and_stays_closed(env, change, why):
+    m = mail(1)
+    assert go(env, [m], TALK)[0]["alerts"] == 1
+    box = [dict(m, **change)] if change else []
+    res, st, _ = go(env, box, TALK)
+    assert res["alerts"] == 0 and why in st["closed"]["C1"]["why"]
+    assert go(env, box, TALK)[0]["alerts"] == 0
+
+
+def test_already_in_a_folder_when_the_alert_opened_is_not_filed(env):
+    m = mail(1, folder="jobs")       # an Outlook rule put it there first
+    go(env, [m], TALK)
+    assert go(env, [m])[0]["alerts"] == 1
+
+
+@pytest.mark.parametrize("classes,opens", [(["conversation-request"], 1), (["screen"], 1), (["not-job"], 0),
+                                           (["received"], 0), (["rejected"], 0)])
+def test_new_message_reopens_a_closed_thread(env, classes, opens):
+    box = [mail(1), sent(2, "13:30:00")]
+    assert go(env, box, TALK)[0]["alerts"] == 0
+    new = dict(mail(3, at="14:30:00", subject="Re: hello"), bodyPreview="Tuesday works?")    # no keyword
+    res, _, calls = go(env, box + [new], [ans(1, classes, company="Acme")])
+    assert res["alerts"] == opens
+    assert "Tracked thread\nFrom: pat" in calls[0][1]["input"]
+
+
+def test_one_alert_per_thread_whatever_the_company_wording(env):
+    go(env, [mail(1)], TALK)
+    _, st, _ = go(env, [mail(1), mail(2, at="14:00:00")], [ans(1, ["conversation-request"], company="Acme via Beta")])
+    assert [a["at"] for a in st["alerts"].values()] == ["2026-10-24T14:00:00Z"]
+
+
+def test_manual_close_survives_and_a_new_message_reopens(env):
+    _, st, _ = go(env, [mail(1)], TALK)
+    assert iw.clear(next(iter(st["alerts"])), job_dir=env)
+    assert go(env, [mail(1)], TALK)[0]["alerts"] == 0
+    assert go(env, [mail(1), mail(2, at="14:00:00")], [ans(1, ["conversation-request"])])[0]["alerts"] == 1
+
+
+def test_line_deleted_during_a_run_stays_deleted(env):
+    go(env, [mail(1)], TALK)
+    report = env / "Inbox_Watch.md"
+
+    class DeletesMidRun(FakeGraph):
+        def _graph_get(self, *a, **k):
+            report.write_text("\n".join(x for x in report.read_text().split("\n") if "iw:" not in x))
+            return super()._graph_get(*a, **k)
+    assert go(env, DeletesMidRun([mail(1)], {}))[0]["alerts"] == 0
+    assert go(env, [mail(1)])[0]["alerts"] == 0
+
+
+def test_damaged_report_clears_nothing(env):
+    go(env, [mail(1)], TALK)
+    (env / "Inbox_Watch.md").write_text("")
+    assert go(env, [mail(1)])[0]["alerts"] == 1
+
+
+@pytest.mark.parametrize("bad", ["/me/mailFolders/deleteditems", "conversationId", "internetMessageId"])
+def test_failed_mailbox_check_closes_nothing_and_says_so(env, bad):
+    box = [mail(1), mail(2, "b@beta.com", conv="C2")]
+    go(env, box, TALK + [ans(2, ["cold-inbound"], company="Beta")])
+
+    class Boom(FakeGraph):
+        def _graph_get(self, path, params=None, headers=None):
+            if path == bad or (params or {}).get("$filter", "").startswith(bad):
+                raise RuntimeError("Graph returned HTTP 502")
+            return super()._graph_get(path, params, headers)
+    res, _, _ = go(env, Boom([], {}))          # both emails gone, but the check cannot finish
+    assert res["alerts"] == 2 and "no alerts closed" in res["error"]
+    report = (env / "Inbox_Watch.md").read_text()
+    assert "**Last run failed:** mailbox check" in report and "## NEEDS YOU (2)" in report
+    assert report.count("- ⚠ ") == 2
+
+
+def test_wrong_account_closes_nothing(env, monkeypatch):
+    go(env, [mail(1)], TALK)
+    monkeypatch.setenv("INBOX_WATCH_ME", "me@x.com")
+
+    class Other(FakeGraph):
+        def _graph_get(self, path, params=None, headers=None):
+            return {"mail": "other@x.com"} if path == "/me" else super()._graph_get(path, params, headers)
+    res, _, _ = go(env, Other([], {}))
+    assert res["alerts"] == 1 and "different account" in res["error"]
+
+
+def test_classifier_failure_does_not_block_closing(env):
+    go(env, [mail(1)], TALK)
+    box = [mail(1), sent(2, "13:30:00"), mail(3, "b@beta.com", conv="C2")]
+    res = iw.run(False, ol=FakeGraph(box, {m["id"]: "x" for m in box}), rows=ROWS, now=NOW, job_dir=env,
+                 runner=lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="down"))
+    assert "claude exited 1" in res["error"] and res["alerts"] == 0
+
+
+def test_old_alert_without_ids_and_check_writes_nothing(env, capsys):
+    m = mail(1)
+    _, st, _ = go(env, [m], TALK)
+    for a in st["alerts"].values():
+        for k in ("conv", "imid", "from", "at"):
+            a.pop(k)
+    path = iw.STATE_DIR / "state.json"
+    iw.save_state(path, st)
+    before = path.read_text(), (env / "Inbox_Watch.md").read_text()
+    iw.check(FakeGraph([m, sent(2, "13:30:00")], {}))
+    assert "1 would close, 0 stay open" in capsys.readouterr().out
+    assert before == (path.read_text(), (env / "Inbox_Watch.md").read_text())
+    assert go(env, [m, sent(2, "13:30:00")])[0]["alerts"] == 0
